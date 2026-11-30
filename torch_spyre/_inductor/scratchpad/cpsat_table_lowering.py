@@ -31,19 +31,20 @@ A sum stays linear, so no table crosses two of its terms. A product of several
 operands is gated by one that reads a boolean literal only and is 0 at one of its
 values: its rest is the product with the literal at the other, so no table reads the
 literal, and it is a switch on the literal whose values are 0 and 1. A relayout
-charge is gated by its literal too. Any other product that
-divides is one table, divided once. Any other product is a switch on one of its
-operands where that has fewer entries than its one table, so no table crosses that
-factor and the rest. Any other node is a table, and a parent that reads a sum or a
-switch as a list reads the node's table, which the printer makes from the node's
-operands' tables (TableLowering.table). A table is over the node's inputs, over
-its operands' positions, each ranked to its distinct values, or, for a Min or Max, by
-rung: its ladder at the min or max of its operands' positions on it. It takes the way
-with the fewest entries (rule 3), the next where that one's list is not finite, and
-is refused when none fits the cap. Its list is the numpy core's function of its sympy
-class (``numpy_eval``) applied to its operands' tables; a class the core has no
-function for is refused. The CP-SAT layout solver lowers its cost objective through
-``lower_cost_with_tables``.
+charge is gated by its literal too. Any other product that divides is one table,
+divided once. Any other product is a switch on one of its operands where that has
+fewer entries than its one table, so no table crosses that factor and the rest. Any
+other node is a table, and a parent that reads a sum or a switch as a list reads the
+node's table, which the printer makes from the node's operands' tables
+(TableLowering.table). A table is over the node's inputs, over its operands'
+positions, each ranked to its distinct values, or, for a Min or Max, by rung: its
+ladder at the min or max of its operands' positions on it. It takes the way with the
+fewest entries (rule 3), the next where that one's list is not finite, and is
+refused when none fits the cap. Its list is the node computed from its operands'
+tables as lambdify computes it (lambdify_value): a product and a power by their
+structure, any other class by the numpy core's function of it (numpy_eval); a class
+the core has no function for is refused. The CP-SAT layout solver lowers its cost
+objective through ``lower_cost_with_tables``.
 """
 
 from __future__ import annotations
@@ -586,13 +587,13 @@ def _one_variable(
 
 
 def _values(expr: sympy.Basic, count: int, lists: list[np.ndarray]) -> np.ndarray:
-    """expr's list of count values, the numpy core's function of it on its operands'
-    lists: bool for a condition, float otherwise. A RecursionError is left to
-    TableLowering.print."""
+    """expr's list of count values, computed from its operands' lists as lambdify
+    computes it (lambdify_value): bool for a condition, float otherwise. A
+    RecursionError is left to TableLowering.print."""
     dtype = bool if _is_condition(expr) else float
     with np.errstate(all="ignore"):
         try:
-            result = np.asarray(numpy_eval(expr, lists), dtype=dtype)
+            result = np.asarray(lambdify_value(expr, lists), dtype=dtype)
         except RecursionError:
             raise
         except Exception as exc:
@@ -710,10 +711,9 @@ def _cheapest(
     layouts (_layouts) or one of made, tables already made: the one with the fewest
     entries, its list's and its lookups' (rule 3), a layout over one made on a tie
     and the inputs over the compacted; None where none fits. A layout's list is
-    expr's numpy core function of the parts' lists on it (_values), and only the
-    layout taken is computed, but where its list is not finite the next is: a
-    compacted layout whose positions share an input also holds rows no assignment
-    reaches."""
+    expr computed from the parts' lists on it (_values), and only the layout taken is
+    computed, but where its list is not finite the next is: a compacted layout whose
+    positions share an input also holds rows no assignment reaches."""
     layouts = _layouts(parts)
     sizes = [_size(positions) for positions, _ in layouts]
     made = [table for table in made if table.index.size <= cap]
@@ -775,67 +775,6 @@ def _by_rung(parts: Sequence[TableRealization], is_min: bool) -> TableRealizatio
 # entry and a number standing for itself at every entry.
 
 
-def divides(factor: sympy.Basic) -> bool:
-    """Whether factor, a factor of a Mul, is one lambdify prints it dividing by: a
-    power with a negative rational exponent. A rational coefficient is not: lambdify
-    prints a/49 as (1/49)*a."""
-    return (
-        isinstance(factor, sympy.Pow)
-        and bool(factor.exp.is_Rational)
-        and bool(factor.exp.is_negative)
-    )
-
-
-def factors(expr: sympy.Mul) -> Sequence[sympy.Basic]:
-    """expr's factors in the order lambdify multiplies them, as_ordered_factors(), for
-    three or more: two give the same product either way, and the sort costs."""
-    return expr.as_ordered_factors() if len(expr.args) > 2 else expr.args
-
-
-def operands(expr: sympy.Basic) -> list[sympy.Basic]:
-    """The nodes whose values numpy_eval(expr, ...) takes, in order: a Piecewise's
-    arms' values and conditions, value then condition; a Mul's factors in the order
-    lambdify multiplies them (factors), one it divides by (divides) as its base; any
-    other node's arguments."""
-    if isinstance(expr, sympy.Piecewise):
-        return [part for pair in expr.args for part in pair.args]
-    if isinstance(expr, sympy.Mul):
-        return [factor.base if divides(factor) else factor for factor in factors(expr)]
-    return list(expr.args)
-
-
-def _power(base: Any, exp: sympy.Basic, value: Any) -> Any:
-    """base raised to exp, a sympy exponent of value value, as lambdify prints it: a
-    power of one half is sqrt(base) and one of minus a half 1/sqrt(base), where
-    base**0.5 is not always the correctly rounded root."""
-    if exp == sympy.S.Half:
-        return np.sqrt(np.asarray(base, dtype=float))[()]
-    if exp == -sympy.S.Half:
-        return 1 / np.sqrt(np.asarray(base, dtype=float))[()]
-    return base**value
-
-
-def _pow(expr: sympy.Pow, values: Sequence[Any]) -> Any:
-    base, value = values
-    return _power(base, expr.exp, value)
-
-
-def _mul(expr: sympy.Mul, values: Sequence[Any]) -> Any:
-    """A Mul from the values of operands(expr), as lambdify prints it: the product of
-    the factors it does not divide by, in its printed order, divided once by the
-    product of the bases of those it does, each raised to minus its exponent. 98/a is
-    2 at a = 49, where 98 * (1/a) is under 2; a/49 is (1/49) * a."""
-    above: list[Any] = []
-    below: list[Any] = []
-    for factor, value in zip(factors(expr), values):
-        if divides(factor):
-            exp = -factor.exp
-            below.append(_power(value, exp, int(exp) if exp.is_Integer else float(exp)))
-        else:
-            above.append(value)
-    return math.prod(above) / math.prod(below) if below else math.prod(above)
-
-
 def _pairwise(binary: Callable[[Any, Any], Any]) -> Callable[..., Any]:
     """An n-ary function from a binary numpy one, applied pairwise from the left."""
     return lambda *values: reduce(binary, values)
@@ -870,9 +809,9 @@ def _relayout_charge(is_lx: Any, division: Any, *prices: Any) -> Any:
     return is_lx * (np.select(priced, prices, default=0.0) if priced else 0.0)
 
 
-# Add and the relationals are Python's own, as are a Mul's and a Pow's (NODE_FUNC_MAP):
-# a numpy array takes them entry by entry. log and exp are numpy's over floats, so
-# their operands are made floats first.
+# Add and the relationals are Python's own: a numpy array takes them entry by entry.
+# log and exp are numpy's over floats, so their operands are made floats first. A Mul
+# and a Pow are lambdify_value's, by their nodes.
 NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
     sympy.Add: lambda *values: sum(values),
     sympy.Abs: np.abs,
@@ -898,23 +837,12 @@ NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
 }
 
 
-# The classes lambdify prints by their node, not by a function of their operands'
-# values: a Mul's divisions and order, a Pow's square roots.
-NODE_FUNC_MAP: dict[type, Callable[[Any, Sequence[Any]], Any]] = {
-    sympy.Mul: _mul,
-    sympy.Pow: _pow,
-}
-
-
 def numpy_eval(expr: sympy.Basic, values: Sequence[Any]) -> Any:
-    """expr's value from values, the values of operands(expr) in order. A Mul or a
-    Pow is computed from its node as lambdify prints it (NODE_FUNC_MAP). Any other
-    node's function is that of its class, or of the nearest class along its MRO that
-    has one, or else an implemented function's ``_imp_``, which takes scalars, at each
-    entry. Raises NotImplementedError, naming the class, when it has neither."""
+    """expr's value from values, the values of operands(expr) in order. Its function
+    is that of its class, or of the nearest class along its MRO that has one, or else
+    an implemented function's ``_imp_``, which takes scalars, at each entry. Raises
+    NotImplementedError, naming the class, when it has neither."""
     for cls in type(expr).__mro__:
-        if cls in NODE_FUNC_MAP:
-            return NODE_FUNC_MAP[cls](expr, values)
         if cls in NUMPY_FUNC_MAP:
             return NUMPY_FUNC_MAP[cls](*values)
     imp = getattr(expr, "_imp_", None)
@@ -930,6 +858,74 @@ def _is_condition(expr: sympy.Basic) -> bool:
     """Whether expr is a condition: a relational, a logical operation, true or false,
     and not a symbol."""
     return isinstance(expr, Boolean) and not isinstance(expr, sympy.Symbol)
+
+
+def divides(factor: sympy.Basic) -> bool:
+    """Whether factor, a factor of a Mul, is one lambdify prints it dividing by: a
+    power with a negative rational exponent. A rational coefficient is not: lambdify
+    prints a/49 as (1/49)*a."""
+    return (
+        isinstance(factor, sympy.Pow)
+        and bool(factor.exp.is_Rational)
+        and bool(factor.exp.is_negative)
+    )
+
+
+def factors(expr: sympy.Mul) -> Sequence[sympy.Basic]:
+    """expr's factors in the order lambdify multiplies them, as_ordered_factors(), for
+    three or more: two give the same product either way, and the sort costs."""
+    return expr.as_ordered_factors() if len(expr.args) > 2 else expr.args
+
+
+def operands(expr: sympy.Basic) -> list[sympy.Basic]:
+    """The nodes whose values lambdify_value(expr, ...) takes, in order: a Piecewise's
+    arms' values and conditions, value then condition; a Mul's factors in the order
+    lambdify multiplies them (factors), one it divides by (divides) as its base; any
+    other node's arguments."""
+    if isinstance(expr, sympy.Piecewise):
+        return [part for pair in expr.args for part in pair.args]
+    if isinstance(expr, sympy.Mul):
+        return [factor.base if divides(factor) else factor for factor in factors(expr)]
+    return list(expr.args)
+
+
+def lambdify_value(expr: sympy.Basic, values: Sequence[Any]) -> Any:
+    """expr's value from values, the values of operands(expr) in order, as lambdify
+    computes it: a Mul (_product) and a Pow (_power) by their structure, any other
+    node by the numpy core's function of its class (numpy_eval)."""
+    if isinstance(expr, sympy.Mul):
+        return _product(expr, values)
+    if isinstance(expr, sympy.Pow):
+        base, exp = values
+        return _power(base, expr.exp, exp)
+    return numpy_eval(expr, values)
+
+
+def _power(base: Any, exp: sympy.Basic, value: Any) -> Any:
+    """base raised to exp, a sympy exponent of value value, as lambdify prints it: a
+    power of one half is sqrt(base) and one of minus a half 1/sqrt(base), where
+    base**0.5 is not always the correctly rounded root."""
+    if exp == sympy.S.Half:
+        return np.sqrt(np.asarray(base, dtype=float))[()]
+    if exp == -sympy.S.Half:
+        return 1 / np.sqrt(np.asarray(base, dtype=float))[()]
+    return base**value
+
+
+def _product(expr: sympy.Mul, values: Sequence[Any]) -> Any:
+    """A Mul from the values of operands(expr), as lambdify prints it: the product of
+    the factors it does not divide by, in its printed order, divided once by the
+    product of the bases of those it does, each raised to minus its exponent. 98/a is
+    2 at a = 49, where 98 * (1/a) is under 2; a/49 is (1/49) * a."""
+    above: list[Any] = []
+    below: list[Any] = []
+    for factor, value in zip(factors(expr), values):
+        if divides(factor):
+            exp = -factor.exp
+            below.append(_power(value, exp, int(exp) if exp.is_Integer else float(exp)))
+        else:
+            above.append(value)
+    return math.prod(above) / math.prod(below) if below else math.prod(above)
 
 
 class TableLowering(Printer):
@@ -1034,7 +1030,7 @@ class TableLowering(Printer):
     def _print_Mul(self, expr: sympy.Mul) -> AbstractRealization | None:
         """A product of several operands is gated (_gated) where one of them is a
         gate, its constants in the gate's rest. Otherwise a product that divides
-        (divides), 98*k/a, is declined: one table, divided once in the numpy core as
+        (divides), 98*k/a, is declined: one table, divided once (lambdify_value) as
         lambdify prints it, and no table of 1/a, so 98*k/a is 2k at a = 49, where k
         times 98 * (1/49) is under 2k; where an operand has no table, it is a switch
         on that quotient of the others (_divided). Any other product of several
@@ -1251,8 +1247,9 @@ class TableLowering(Printer):
 def _sum(operands: Sequence[AbstractRealization]) -> SumRealization:
     """operands added, kept linear. Terms with one sum_key are joined into one: lists
     on one position, constants among them, added in float, one lookup and one
-    rounding; switches on one factor, gates among them, one over their rests' sum. Any other operand, as sqrt(2) * (a + b) is (sympy
-    distributes only a number), stays one term."""
+    rounding; switches on one factor, gates among them, one over their rests' sum.
+    Any other operand, as sqrt(2) * (a + b) is (sympy distributes only a number),
+    stays one term."""
     groups: dict[Hashable, list[AbstractRealization]] = {}
     for operand in operands:
         groups.setdefault(operand.sum_key(), []).append(operand)

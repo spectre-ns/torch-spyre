@@ -61,6 +61,7 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     TableLowering,
     TableLoweringError,
     UnitIndex,
+    lambdify_value,
     numpy_eval,
     operands,
 )
@@ -1138,10 +1139,10 @@ def test_a_literal_times_a_sum_is_a_gate():
 def test_a_product_takes_its_switch_or_its_table_by_entries():
     """A factor with a repeated value times a short list keeps its table, 6 entries
     against 7; the step-by-step graph's product is a switch on split_b's two rows,
-    its 0/1 variable its own cases, 3 against 6, with
-    split_a**0.5 for its split_a**-2, which divides and makes it one table. A factor
-    of one value scales the rest, with no lookup. Under a log or a power a product is
-    read as its table, and no switch is built."""
+    its 0/1 variable its own cases, 3 against 6, with split_a**0.5 for its
+    split_a**-2, which divides and makes it one table. A factor of one value scales
+    the rest, with no lookup. Under a log or a power a product is read as its table,
+    and no switch is built."""
     case = Case()
     case.add_input("a", a=[1.0, 1.0, 2.0])
     case.add_input("b", b=[3.0, 5.0])
@@ -1279,7 +1280,7 @@ def test_a_quotient_is_divided_as_lambdify_prints_it():
 
 
 def test_a_product_that_divides_is_divided_once_as_lambdify_prints_it():
-    """98*k/a is one table, divided once in the numpy core as lambdify prints it, so
+    """98*k/a is one table, divided once (lambdify_value) as lambdify prints it, so
     it is exact at every assignment where 98 * (1/49) would floor one low. b/49 is
     (1/49)*b, as lambdify prints it too, and its list is lambdify's."""
     case = Case()
@@ -1334,6 +1335,73 @@ def test_a_gated_or_tabled_quotient_is_divided_as_lambdify_prints_it(
 
 # Expressions over a, b and c, each node's list, read at every assignment of its
 # inputs, compared with Stage 1's.
+
+
+# Forms lambdify prints by their node: a Mul with a negative power as one division and
+# a rational coefficient as a factor, (1/49)*x; a power of a half as sqrt(x) and of
+# minus a half as 1/sqrt(x).
+PRINTED_FORMS = [
+    lambda x, y: 98 / x,
+    lambda x, y: x / 49,
+    lambda x, y: 98 * x / y**2,
+    lambda x, y: x / (3 * y),
+    lambda x, y: x / sympy.sqrt(y),
+    lambda x, y: sympy.floor(98 / x),
+    lambda x, y: 98 / x >= 2,
+    lambda x, y: sympy.sqrt(x),
+    lambda x, y: x ** sympy.Rational(-1, 2),
+    lambda x, y: x ** sympy.Rational(3, 2),
+    lambda x, y: x**-2,
+]
+
+
+def test_a_mul_or_a_pow_is_computed_as_lambdify_prints_it():
+    """98/x is Mul(98, Pow(x, -1)): from the list of 1/x it would be 98 * (1/x), one
+    ulp under 2 at x = 49. A Mul reads a power with a negative exponent as its base
+    (operands) and divides once by it, and multiplies by a rational, as lambdify
+    prints x/49; a power of a half is sqrt(x), which x**0.5 is not at x = 2921, and a
+    lone x**(-1/2) is 1/sqrt(x). Each list is lambdify's to the bit."""
+    assert math.floor(98 * (1 / 49)) == 1 and 2921**0.5 != math.sqrt(2921)
+    x, y = sympy.symbols("x y", positive=True)
+    assert lowering.operands(98 / x) == [98, x]
+    assert lowering.operands(x / 49) == [sympy.Rational(1, 49), x]
+    assert set(lowering.operands(x * y**-2)) == {x, y}
+    assert set(lowering.operands(x**2 * y)) == {x**2, y}
+    columns = {"x": [49.0, 7.0, 98.0, 2921.0], "y": [4.0, 4.0, 4.0, 9.0]}
+    for form in PRINTED_FORMS:
+        case = Case()
+        case.add_input("a", **columns)
+        x, y = case.symbol("x"), case.symbol("y")
+        expr = form(x, y)
+        table = TableLowering(case.inputs, cap=CAP).table(expr)
+        lambdified = sympy.lambdify([x, y], expr, modules="numpy")
+        expected = lambdified(*(np.asarray(column) for column in columns.values()))
+        assert list(table.values) == list(expected), expr
+
+
+def test_a_mul_multiplies_in_the_order_lambdify_prints_it():
+    """lambdify multiplies a Mul's factors in as_ordered_factors() order, which need
+    not be the order of its args: here the args put the Piecewise before the sum, and
+    multiplying in that order is one ulp off lambdify at x = 0, y = 1."""
+    columns = {"x": [0.0, 0.0, 1.0], "y": [1.0, 2.0, 1.0]}
+    case = Case()
+    case.add_input("a", **columns)
+    x, y = case.symbol("x"), case.symbol("y")
+    pick = sympy.Piecewise((1.09235648634148, sympy.Eq(y, 1)), (1.7, True))
+    c = sympy.Float("0.00666666666666667")
+    expr = sympy.Mul(c, pick, 128000 - 128000 * x, evaluate=False)
+    assert list(expr.args) != expr.as_ordered_factors() == lowering.operands(expr)
+    by_args = math.prod([0.00666666666666667, 1.09235648634148, 128000])
+    printed = math.prod([0.00666666666666667, 128000, 1.09235648634148])
+    assert by_args != printed
+    table = TableLowering(case.inputs, cap=CAP).table(expr)
+    lambdified = sympy.lambdify([x, y], expr, modules="numpy")
+    expected = lambdified(*(np.asarray(column) for column in columns.values()))
+    assert list(table.values) == list(expected)
+    assert table.values[0] == printed
+
+
+# Expressions over a, b and c, each node's list compared with Stage 1's.
 STAGE_1_LISTS = [
     lambda a, b, c: a**2 * b + b**0.5 / a,
     lambda a, b, c: (a**0.5 + b) * a + sympy.log(a**0.5 + b),
@@ -2251,16 +2319,16 @@ SPLIT_MENU = {x: [1, 2, 4, 8], y: [8, 2, 4, 1]}
 
 
 def _value(expr: sympy.Basic, env: dict[sympy.Symbol, Any]) -> Any:
-    """expr's value where each symbol has its value in env: the core applied to the
-    values of each node's operands (operands), from the leaves up, as a caller of the
-    core does."""
+    """expr's value where each symbol has its value in env: lambdify_value applied to
+    the values of each node's operands (operands), from the leaves up, as the printer
+    does."""
     if expr in env:
         return env[expr]
     if expr is sympy.true or expr is sympy.false:
         return bool(expr)
     if expr.is_Number:
         return int(expr) if expr.is_Integer else float(expr)
-    return numpy_eval(expr, [_value(operand, env) for operand in operands(expr)])
+    return lambdify_value(expr, [_value(operand, env) for operand in operands(expr)])
 
 
 def _sympy_value(expr: sympy.Basic, point: dict[sympy.Symbol, int]) -> Any:
@@ -2362,71 +2430,14 @@ def test_a_plain_int_stays_exact_at_any_size():
     """Add, Mul and Pow are Python's own, so numbers past int64 are exact, alone and
     in an object array. A sum of floats is Python's sum and a product math.prod."""
     big = 2**62
-    assert numpy_eval(x + y, [big, big]) == 2**63
-    assert numpy_eval(x * y, [big, big]) == 2**124
-    assert numpy_eval(x**y, [3, 50]) == 3**50
+    assert lambdify_value(x + y, [big, big]) == 2**63
+    assert lambdify_value(x * y, [big, big]) == 2**124
+    assert lambdify_value(x**y, [3, 50]) == 3**50
     column = np.asarray([big, 3], dtype=object)
-    assert list(numpy_eval(x * y, [column, column])) == [2**124, 9]
+    assert list(lambdify_value(x * y, [column, column])) == [2**124, 9]
     floats = [0.1, 0.2, 0.3]
-    assert numpy_eval(x + y + 1, floats) == sum(floats)
-    assert numpy_eval(x * y * 2, floats) == math.prod(floats)
-
-
-# Forms lambdify prints by their node: a Mul with a negative power as one division and
-# a rational coefficient as a factor, (1/49)*x; a power of a half as sqrt(x) and of
-# minus a half as 1/sqrt(x).
-PRINTED_FORMS = [
-    98 / x,
-    x / 49,
-    98 * x / y**2,
-    x / (3 * y),
-    x / sympy.sqrt(y),
-    sympy.floor(98 / x),
-    98 / x >= 2,
-    sympy.sqrt(x),
-    x ** sympy.Rational(-1, 2),
-    x ** sympy.Rational(3, 2),
-    x**-2,
-]
-
-
-def test_a_mul_or_a_pow_is_computed_as_lambdify_prints_it():
-    """98/x is Mul(98, Pow(x, -1)): from the value of 1/x it would be 98 * (1/x), one
-    ulp under 2 at x = 49. A Mul reads a power with a negative exponent as its base
-    (operands) and divides once by it, and multiplies by a rational, as lambdify
-    prints x/49; a lone x**(-1/2) is 1/sqrt(x). Each value is lambdify's to the bit,
-    over floats and over exact ints."""
-    assert math.floor(98 * (1 / 49)) == 1
-    assert operands(98 / x) == [98, x]
-    assert operands(x / 49) == [sympy.Rational(1, 49), x]
-    assert set(operands(x * y**-2)) == {x, y}
-    assert set(operands(x**2 * y)) == {x**2, y}
-    floats = {x: np.asarray([49.0, 7.0, 98.0]), y: 4.0}
-    ints = {x: np.asarray([49, 7, 98], dtype=object), y: 4}
-    for expr in PRINTED_FORMS:
-        over_floats = sympy.lambdify([x, y], expr, modules="numpy")
-        at_ints = sympy.lambdify([x, y], expr, modules="math")
-        expected = list(over_floats(floats[x], floats[y]))
-        assert list(_value(expr, floats)) == expected, expr
-        expected = [at_ints(value, ints[y]) for value in ints[x]]
-        assert list(_value(expr, ints)) == expected, expr
-
-
-def test_a_mul_multiplies_in_the_order_lambdify_prints_it():
-    """lambdify multiplies a Mul's factors in as_ordered_factors() order, which need
-    not be the order of its args: here the args put the Piecewise before the sum, and
-    multiplying in that order is one ulp off lambdify at x = 0, y = 1."""
-    pick = sympy.Piecewise((1.09235648634148, sympy.Eq(y, 1)), (1.7, True))
-    c = sympy.Float("0.00666666666666667")
-    expr = sympy.Mul(c, pick, 128000 - 128000 * x, evaluate=False)
-    assert list(expr.args) != expr.as_ordered_factors() == operands(expr)
-    by_args = math.prod([0.00666666666666667, 1.09235648634148, 128000])
-    printed = math.prod([0.00666666666666667, 128000, 1.09235648634148])
-    assert by_args != printed
-    env = {x: np.asarray([0.0, 0.0, 1.0]), y: np.asarray([1.0, 2.0, 1.0])}
-    lambdified = sympy.lambdify([x, y], expr, modules="numpy")
-    assert list(_value(expr, env)) == list(lambdified(env[x], env[y]))
-    assert _value(expr, {x: 0.0, y: 1.0}) == printed
+    assert lambdify_value(x + y + 1, floats) == sum(floats)
+    assert lambdify_value(x * y * 2, floats) == math.prod(floats)
 
 
 def test_a_number_stands_at_every_entry():
