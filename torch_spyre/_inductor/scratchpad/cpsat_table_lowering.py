@@ -1204,7 +1204,9 @@ class TableLowering(Printer):
     def _operation(
         self, expr: sympy.Basic, made: Sequence[TableRealization] = ()
     ) -> TableRealization:
-        """expr as its table (_tabulated) of its operands' tables, or one of made. An
+        """expr as its table (_tabulated) of its operands' tables, or one of made:
+        tables of expr the caller has built another way, as _extreme builds a Min or
+        Max by rung, which _tabulated weighs against the layouts by their entries. An
         operation on numbers is computed the same way, on a UnitIndex, so sqrt(19)
         equals sqrt(a) at a = 19 (sympy's float is one double below)."""
         if not operands(expr):
