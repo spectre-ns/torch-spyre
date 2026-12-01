@@ -122,7 +122,7 @@ class Index(ABC):
         """The entries of the lookups it is read through."""
 
     @abstractmethod
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         """The input positions it is made from."""
 
     @abstractmethod
@@ -143,39 +143,11 @@ class InputIndex(Index):
     def entries(self) -> int:
         return 0
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return (self,)
 
     def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         return self.var - self.lo if self.lo else self.var
-
-    def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
-        return grid[self]
-
-
-@dataclass(frozen=True)
-class LocateIndex(Index):
-    """A leaf: the position of a variable whose domain has gaps, one lookup,
-    values[position] == var, values the domain's, lowest first."""
-
-    var: cp_model.IntVar
-    values: tuple[int, ...]
-    size: int = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "size", len(self.values))
-
-    def entries(self) -> int:
-        return self.size
-
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
-        return (self,)
-
-    @memoize_method
-    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
-        position = model.new_int_var(0, self.size - 1, "locate")
-        model.add_element(position, list(self.values), self.var)
-        return position
 
     def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
         return grid[self]
@@ -190,7 +162,7 @@ class UnitIndex(Index):
     def entries(self) -> int:
         return 0
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return ()
 
     def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
@@ -214,7 +186,7 @@ class CombineIndex(Index):
     def entries(self) -> int:
         return self.left.entries() + self.right.entries()
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return self.left.inputs() + self.right.inputs()
 
     @memoize_method
@@ -240,7 +212,7 @@ class CompactIndex(Index):
     def entries(self) -> int:
         return len(self.remap) + self.parent.entries()
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return self.parent.inputs()
 
     @memoize_method
@@ -269,7 +241,7 @@ class ExtremeIndex(Index):
     def entries(self) -> int:
         return sum(rung.entries() for rung in self.rungs)
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return tuple(i for rung in self.rungs for i in rung.inputs())
 
     @memoize_method
@@ -313,9 +285,8 @@ def _link(
     """out, a position or a cost read off columns, as one table constraint. A column
     made by a combine, a compact or a rung is listed as the positions it is made from,
     where the rows are no more than the entries of the lookups taken in (taken, to
-    start, the link's own). An input is listed as its variable, so a domain with gaps
-    needs no position lookup. None where the constraint would list columns
-    unchanged."""
+    start, the link's own). An input is listed as its variable. None where the
+    constraint would list columns unchanged."""
     leaves = tuple(dict.fromkeys(leaf for c in columns for leaf in c.inputs()))
     if _size(leaves) > TABLE_GRID:
         return None
@@ -337,8 +308,7 @@ def _link(
             if fits(trial, taken + entries):
                 listed, taken, progress = trial, taken + entries, True
                 break
-    located = any(isinstance(c, LocateIndex) for c in listed)
-    if (listed == list(columns) and not located) or not fits(listed, taken):
+    if listed == list(columns) or not fits(listed, taken):
         return None
     size = _size(leaves)
     out_values = np.broadcast_to(out(grid), (size,))
@@ -347,8 +317,7 @@ def _link(
         cp_model.Domain.from_values(sorted(set(out_values.tolist()))), name
     )
     variables = [
-        c.var if isinstance(c, (InputIndex, LocateIndex)) else c.cp_expr(model)
-        for c in listed
+        c.var if isinstance(c, InputIndex) else c.cp_expr(model) for c in listed
     ]
     model.add_allowed_assignments([*variables, target], rows.tolist())
     return target
@@ -377,8 +346,6 @@ def _columns(
     for c in columns:
         if isinstance(c, InputIndex):
             value = grid[c] + c.lo
-        elif isinstance(c, LocateIndex):
-            value = np.asarray(c.values)[grid[c]]
         else:
             value = c.on_grid(grid)
         values.append(np.broadcast_to(value, (size,)))
@@ -991,8 +958,7 @@ class TableLowering(Printer):
         raise NotImplementedError("TableLowering prints realizations: call print")
 
     def _print_Symbol(self, expr: sympy.Symbol) -> AbstractRealization:
-        """A symbol's column on its variable: its own position, or one looked up
-        (LocateIndex) where its domain has gaps."""
+        """A symbol's column on its variable. A domain with gaps is refused."""
         if expr not in self.inputs:
             raise TableLoweringError(expr, "a symbol with no input")
         var, values = self.inputs[expr]
@@ -1000,20 +966,16 @@ class TableLowering(Printer):
             raise TableLoweringError(
                 expr, f"a variable that is not an IntVar ({type(var).__name__})"
             )
-        intervals = _intervals(var)
-        count = sum(hi - lo + 1 for lo, hi in intervals)
-        if len(values) != count:
+        domain = list(var.proto.domain)  # its intervals, flattened: lowest first
+        if len(domain) != 2:
+            raise TableLoweringError(expr, "a variable whose domain has gaps")
+        lo, hi = domain
+        if len(values) != hi - lo + 1:
             raise TableLoweringError(
                 expr,
-                f"{len(values)} values for a variable with {count}, "
-                f"{intervals[0][0]} to {intervals[-1][1]}",
+                f"{len(values)} values for a variable with {hi - lo + 1}, {lo} to {hi}",
             )
-        index: Index
-        if len(intervals) == 1:
-            index = InputIndex(var, size=count, lo=intervals[0][0])
-        else:
-            domain = tuple(v for lo, hi in intervals for v in range(lo, hi + 1))
-            index = LocateIndex(var, domain)
+        index = InputIndex(var, size=len(values), lo=lo)
         try:
             column = TableRealization(values=values, index=index)
         except (TypeError, ValueError) as exc:
@@ -1206,7 +1168,9 @@ class TableLowering(Printer):
     def _operation(
         self, expr: sympy.Basic, made: Sequence[TableRealization] = ()
     ) -> TableRealization:
-        """expr as its table (_tabulated) of its operands' tables, or one of made. An
+        """expr as its table (_tabulated) of its operands' tables, or one of made:
+        tables of expr the caller has built another way, as _extreme builds a Min or
+        Max by rung, which _tabulated weighs against the layouts by their entries. An
         operation on numbers is computed the same way, on a UnitIndex, so sqrt(19)
         equals sqrt(a) at a = 19 (sympy's float is one double below)."""
         if not operands(expr):
