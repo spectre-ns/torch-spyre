@@ -72,10 +72,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     RelayoutCharge,
     RelayoutCopyBuffer,
-    TileAxis,
-    TileSpec,
     ceil_div,
 )
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor.scratchpad import utils

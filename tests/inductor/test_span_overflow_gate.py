@@ -364,7 +364,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     from types import SimpleNamespace
 
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.plan_solver import TileSpec
+    from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
     calls = []
