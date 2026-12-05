@@ -34,6 +34,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     GatherNode,
     InputNode,
+    KeepByIndexNode,
     MatmulNode,
     OpaqueNode,
     OpNode,
@@ -89,6 +90,7 @@ SHARED_NODE_CLASSES: tuple[type[OpNode], ...] = (
     ScatterNode,
     MatmulNode,
     TopKNode,
+    KeepByIndexNode,
     ReductionNode,
     PointwiseNode,
 )
