@@ -57,8 +57,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 
 import sympy
 
+from torch_spyre._inductor import config as inductor_config
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+    BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermutation
@@ -67,6 +69,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivision,
     LifetimeBoundBuffer,
+    MemoryPlanSolver,
     RelayoutCharge,
     ceil_div,
 )
@@ -102,6 +105,24 @@ logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 
 # RNG seed; fixes the (deterministic) search trajectory.
 _SEED = 0
+
+# The packers that can prime the search, by the ``sa_coopt_primer`` setting.
+_PRIMERS: dict[str, type[MemoryPlanSolver]] = {
+    "firstfit": FirstFitLayoutSolver,
+    "bestfit": BestFitLayoutSolver,
+}
+
+
+def _primer_class() -> type[MemoryPlanSolver]:
+    """The packer ``sa_coopt_primer`` names."""
+    try:
+        return _PRIMERS[inductor_config.sa_coopt_primer]
+    except KeyError:
+        raise ValueError(
+            f"Invalid sa_coopt_primer '{inductor_config.sa_coopt_primer}': expected "
+            "'firstfit' or 'bestfit'."
+        ) from None
+
 
 # Step budget, see _step_budget. The ceiling sits above the layout-only
 # annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``, 5_000) since
@@ -1967,7 +1988,7 @@ class SAFamily:
 
     def _build_seed_packer(self) -> NativePermutationLayoutSolver:
         """Build the packer for the seed state: the per-core sizes ``chosen``
-        implies, a FirstFit-derived ``pi``, and the seed eligibility mask."""
+        implies, a ``pi`` derived from the primer, and the seed eligibility mask."""
         n = len(self._nodes)
         sizes = [self._per_core_size(i, self.chosen[i]) for i in range(n)]
         eligible = [self._eligible(i) for i in range(n)]
@@ -1975,7 +1996,7 @@ class SAFamily:
         self._eligible_mask = bytearray(n)
         self._note_eligibility(dict(enumerate(eligible)))
 
-        # pi from a FirstFit pass over the per-core sizes. FirstFit leaves the
+        # pi from a primer pass over the per-core sizes. The primer leaves the
         # fixed pins unplaced and ``SolverToPermutation`` sorts them after every
         # placed buffer, so they stop displacing eligible buffers upward. They keep
         # a slot, so pi stays a permutation of all n indices and lines up
@@ -1983,10 +2004,10 @@ class SAFamily:
         # division-dependent ineligibility is deliberately *not* expressed here: it
         # must keep its slot so it can re-enter coherently.
         ff_bufs = self._lifetime_buffers(sizes)
-        # FirstFit rejects an in-place child larger than its parent outright; the
+        # The primer rejects an in-place child larger than its parent outright; the
         # packer instead skips such a pair per move, as sizes change with the
-        # division. Drop those pairs for the seed pass only, as
-        # ExhaustiveSearchSolver does (an unsized parent clamps to 0 here).
+        # division. Drop those pairs for the seed pass only (an unsized parent
+        # clamps to 0 here).
         for b in ff_bufs:
             child_size = sizes[self._name_to_idx[b.name]]
             b.in_place_parents = [
@@ -2002,10 +2023,10 @@ class SAFamily:
         for idx in range(n):
             if self._nodes[idx].is_relayout_copy:
                 ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
-        # Deep-copied so FirstFit lays out its own objects, never the ones the
+        # Deep-copied so the primer lays out its own objects, never the ones the
         # solver mutates; SolverToPermutation reads addresses back by name.
         pi = SolverToPermutation(
-            FirstFitLayoutSolver(copy.deepcopy(ff_bufs), self.limit, self.alignment)
+            _primer_class()(copy.deepcopy(ff_bufs), self.limit, self.alignment)
         ).permutation(ff_bufs)
 
         return NativePermutationLayoutSolver(
