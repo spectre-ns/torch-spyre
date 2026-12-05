@@ -662,10 +662,13 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
 
 @needs_ortools
 def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
-    """The menus reach ``_division_map``, which builds the candidates, and
-    ``_solve``, which prices them."""
+    """The menus reach the optimization graph's build, which builds the candidates
+    (:class:`DivisionMenus`), and ``_solve``, which prices them."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
     calls.divide.return_value = allocator_module._DivisionMap({}, set())
+    calls.build.side_effect = lambda *_: setattr(
+        allocator, "_optimization_graph", MagicMock()
+    )
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
@@ -673,12 +676,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
         mock.patch.multiple(
             allocator,
             _relayout_plans_for_solve=MagicMock(return_value=[]),
-            # The candidates come from the optimization graph, not the menus.
-            _build_optimization_graph=MagicMock(
-                side_effect=lambda *_: setattr(
-                    allocator, "_optimization_graph", MagicMock()
-                )
-            ),
+            _build_optimization_graph=calls.build,
             _division_map=calls.divide,
             _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),
@@ -689,32 +687,40 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
         allocator.plan_allocation(
             SimpleNamespace(operations=[]), span_overflow_menus=menus
         )
-    for call in (calls.divide, calls.solve):
-        assert call.call_args.kwargs["span_overflow_menus"] is menus
+    assert calls.build.call_args.args[2] is menus
+    assert calls.solve.call_args.kwargs["span_overflow_menus"] is menus
+    menus_class = allocator._division_menus(menus)
+    assert menus_class._span_overflow_menus is menus
 
 
 @needs_ortools
 def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
-    """If ``_division_map`` gives an op with a menu a candidate off that menu
-    (here the op became pinned after the filter ran), it raises ``SolveError``.
-    The fallback then tiles with the planner's tilings, so the compile goes on."""
+    """If the division menus give an op with a span-overflow menu a candidate off
+    that menu (here the op became pinned after the filter ran), they raise
+    ``SolveError``. The fallback then tiles with the planner's tilings, so the
+    compile goes on."""
+    from torch_spyre._inductor.scratchpad.sog import division_menus
+
     op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
     pins = MagicMock(**{"return_value.reason.return_value": "user work_div hint"})
+    menus = _cpsat_allocator()._division_menus({"buf0": (_D0,)})
     with (
         config.patch({"auto_coarse_tiling": False}),
         mock.patch.multiple(
-            allocator_module,
+            division_menus,
             _DivisionPins=pins,
             _find_distinct_matmul_splits=lambda ops: ((), ()),
             _fp8_matmul_consumer_seeds=lambda graph: {},
-            _upstream_core_division=lambda graph, op: CoreDivision({}),
             _legal_fixed_division=lambda op, divs, reason: divs,
+        ),
+        mock.patch.multiple(
+            menus,
+            _upstream_core_division=lambda graph, op: CoreDivision({}),
+            _committed_op=lambda graph, op: op,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
-        _cpsat_allocator()._division_map(
-            SimpleNamespace(operations=[op]), span_overflow_menus={"buf0": (_D0,)}
-        )
+        menus.build(SimpleNamespace(operations=[op]))
 
 
 @pytest.mark.parametrize("auto", [False, True])
@@ -723,14 +729,16 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
     the untiled frame nor auto tiling's options are enumerated."""
     from torch._inductor.ir import ComputedBuffer, Pointwise
 
+    from torch_spyre._inductor.scratchpad.sog import division_menus
+
     op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
-    allocator_class = allocator_module.CoOptimizingAllocator
-    owner = MagicMock(spec=allocator_class)
+    menus_class = division_menus.DivisionMenus
+    owner = MagicMock(spec=menus_class)
     enumerate_splits = MagicMock(return_value=[{}])
     with (
         config.patch({"auto_coarse_tiling": auto}),
         mock.patch.multiple(
-            allocator_module,
+            division_menus,
             enumerate_work_division_candidates=enumerate_splits,
             _core_division=lambda op, splits, tiling, tile_splits: CoreDivision(
                 splits, tiling=tiling
@@ -742,7 +750,7 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
             lambda op, spec: (["d"] * len(spec.axes), None),
         ),
     ):
-        divisions, _ = allocator_class._enumerate_core_divisions(
+        divisions, _ = menus_class._enumerate_core_divisions(
             owner, op, 4, tiling_menu=(_D0, _D1)
         )
     assert [d.tiling for d in divisions] == [_D0, _D1]
@@ -821,6 +829,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
     from types import SimpleNamespace
 
+    from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
     from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
@@ -831,6 +840,9 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
         _tilings_from_menu=True,
         _get_op_name=lambda o: "pointwise",
         _solver_chooses_tilings=True,
+    )
+    menus = SimpleNamespace(
+        _tilings_from_menu=True, _prescribed_ops=(), _readers_by_name={}
     )
     calls = MagicMock()
     calls.options.return_value = [TileSpec()]
@@ -843,9 +855,8 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
             build_tiling_space=calls.space,
         ),
     ):
-        allocator_class = allocator_module.CoOptimizingAllocator
-        allocator_class._tiling_candidates(allocator, op, 4)
-        allocator_class._division_space(allocator, op)
+        DivisionMenus._tiling_candidates(menus, op, 4)
+        allocator_module.CoOptimizingAllocator._division_space(allocator, op)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
     assert calls.mock_calls == [
@@ -856,15 +867,17 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
-    backstop for a new one: every call to the enumerator in ``allocator.py`` must
-    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the one in
-    ``coarse_tiling.py``, which builds the tiling space the span-overflow menus
-    are checked against. (``enumerate_tilings.py`` calls itself with the bound it
-    was given, and these two modules are its only other callers.)"""
+    backstop for a new one: every call to the enumerator in ``allocator.py`` and in
+    the division menus it builds must pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and
+    so must the one in ``coarse_tiling.py``, which builds the tiling space the
+    span-overflow menus are checked against. (``enumerate_tilings.py`` calls
+    itself with the bound it was given, and these are its only other
+    callers.)"""
     import ast
     import inspect
 
     from torch_spyre._inductor.scratchpad import allocator
+    from torch_spyre._inductor.scratchpad.sog import division_menus
 
     def enumerator_calls(module):
         return [
@@ -875,7 +888,11 @@ def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
             in ("enumerate_tile_options", "build_tiling_space")
         ]
 
-    calls = enumerator_calls(allocator)
+    calls = [
+        call
+        for module in (allocator, division_menus)
+        for call in enumerator_calls(module)
+    ]
     assert len(calls) == 2, [ast.unparse(c)[:60] for c in calls]
     menu_calls = enumerator_calls(coarse_tiling)
     assert len(menu_calls) == 1, [ast.unparse(c)[:60] for c in menu_calls]

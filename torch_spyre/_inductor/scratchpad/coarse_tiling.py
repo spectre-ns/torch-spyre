@@ -878,7 +878,7 @@ class _SolveTilingContext:
     graph, and each op's tiling space, built once per op."""
 
     def __init__(self, graph: GraphLowering) -> None:
-        from .allocator import _DivisionPins
+        from .sog.division_menus import _DivisionPins
 
         self.graph = graph
         self.pins = _DivisionPins(graph, allow_deferred_read_candidates=True)
