@@ -317,6 +317,7 @@ class _Build:
         (read,) = [
             dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)
         ]
+        deps = division_deps(op)
         step = Restickify(
             read_stick_axis=stick_axis(op, read, by_symbol),
             write_stick_axis=stick_axis(op, _write(op), by_symbol),
@@ -326,6 +327,8 @@ class _Build:
                 op, axes, self.deferred, self.division_is_fixed
             ),
             split_domain=split_domain(op, axes),
+            input_deps=deps[0],
+            output_dep=deps[1],
             pinned=True,
             position=depth,
             layout=op.layout,

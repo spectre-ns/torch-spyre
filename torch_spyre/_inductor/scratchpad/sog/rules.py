@@ -36,7 +36,7 @@ from torch_spyre._inductor.constants import (
     TOPK_MAX_K_PER_CORE,
 )
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.pass_utils import concretize_expr
+from torch_spyre._inductor.pass_utils import concretize_expr, is_restickify_coords
 from torch_spyre._inductor.scratchpad.sog.flags import (
     PortFact,
     Restriction,
@@ -44,6 +44,7 @@ from torch_spyre._inductor.scratchpad.sog.flags import (
     has,
 )
 from torch_spyre._inductor.scratchpad.sog.graph import InPort, OutPort
+from torch_spyre._inductor.scratchpad.sog.steps import Restickify
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, OpFactory
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
@@ -96,11 +97,13 @@ class DivisionFrame:
 
 ENCODED_FACTS = PortFact.QFP8WT | PortFact.STAGGERED_EA
 
-SplitRule = Callable[[ComputeNode, DivisionFrame], ConstraintResult]
+# What a rule applies to: a node, or the pinned step an op was already.
+SplitHolder = ComputeNode | Restickify
+SplitRule = Callable[[SplitHolder, DivisionFrame], ConstraintResult]
 
 
 def _padded_reduction_unsplit(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> ConstraintResult:
     """A reduction stick var whose element extent is not a whole number of sticks
     stays on one core: the backend cannot coordinate-mask a dim spread over cores
@@ -116,12 +119,13 @@ def _padded_reduction_unsplit(
     )
 
 
-def _encoded_k_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+def _encoded_k_unsplit(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
     """K stays unsplit when a port is QFP8WT or STAGGERED_EA. Splitting K would need
     partial-sum accumulation across cores, which the QFP8WT matmul kernel does not
     support; a staggered EA reorders elements within a stick along K, so a K-split
     hands each core a strided slice that the matmul's K-fast cohort accumulation
     mis-addresses."""
+    assert isinstance(node, ComputeNode)
     ports = (*node.in_ports(), node.out)
     if not any(common(port.facts, ENCODED_FACTS) for port in ports):
         return ConstraintResult()
@@ -155,7 +159,7 @@ def _reads_with_fact(node: ComputeNode, td: "TensorDep", fact: PortFact) -> bool
     )
 
 
-def _qfp8wt_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+def _qfp8wt_unsplit(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
     """A QFP8WT tensor's second stick dimension and batch dims stay unsplit.
 
     QFP8WT uses a 2D stick layout (2x64 elements, 128 bytes); both stick dims must
@@ -164,6 +168,7 @@ def _qfp8wt_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult
     singleton legal domain ``{1}``. So does any var indexing one of the tensor's
     batch dims (see ``_qfp8wt_unsplittable_coords``).
     """
+    assert isinstance(node, ComputeNode)
     pinned: list["TensorDep"] = []
     if len(frame.input_tds) > 1:
         kernel_td = frame.input_tds[1]
@@ -185,7 +190,7 @@ def _qfp8wt_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult
 
 
 def _indirect_access_unsplit(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> ConstraintResult:
     """A gather value table and a scatter destination have one shared base on every
     core, so their data dims stay at split 1. So does the entry dim of a partial
@@ -199,7 +204,7 @@ def _indirect_access_unsplit(
     return ConstraintResult(allowed_splits={s: frozenset({1}) for s in unsplit})
 
 
-def _topk_splits(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+def _topk_splits(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
     """The search axes stay unsplit. The output K axis splits in every divisor that
     fits within ``SENCORES`` and leaves at most ``TOPK_MAX_K_PER_CORE`` results per
     core. Raises ``Unsupported`` when there is none."""
@@ -252,9 +257,10 @@ def _keep_by_index_axes(node: ComputeNode, frame: DivisionFrame) -> set[sympy.Sy
     return index_vars - output_vars
 
 
-def _keep_by_index_k_split(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+def _keep_by_index_k_split(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
     """Each index-only K axis takes the smallest split that leaves at most
     ``_MAX_K_PER_CORE`` results per core. Raises ``Unsupported`` when none fits."""
+    assert isinstance(node, ComputeNode)
     allowed_splits = {}
     for axis in _keep_by_index_axes(node, frame):
         size = concretize_expr(frame.it_space[axis])
@@ -299,7 +305,7 @@ def _keep_by_index_search_axis(frame: DivisionFrame) -> sympy.Symbol | None:
 
 
 def _keep_by_index_search_unsplit(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> ConstraintResult:
     """The keep_by_index full-search output axis stays whole on each core."""
     search_axis = _keep_by_index_search_axis(frame)
@@ -311,7 +317,7 @@ def _keep_by_index_search_unsplit(
 
 
 def _keep_by_index_adjacent_unsplit(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> ConstraintResult:
     """Block the output dim that encloses a multi-stick keep_by_index search axis.
 
@@ -367,7 +373,7 @@ def _keep_by_index_adjacent_unsplit(
     return ConstraintResult(blocked=blocked)
 
 
-def _window_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+def _window_unsplit(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
     """Pooling and convolution kernel windows stay local to each core."""
     assert isinstance(node, WindowedReductionNode)
     if node.reduction_type in POOL_OPS:
@@ -392,7 +398,7 @@ def _window_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult
 
 
 def _strided_spatial_unsplit(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> ConstraintResult:
     """Block output image dims for strided windows while the config forbids splitting
     them. Span-limit commitments win, handled by ``merge_constraint_results``."""
@@ -409,7 +415,7 @@ def _strided_spatial_unsplit(
 
 
 def _multi_axis_reduction_unsplit(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> ConstraintResult:
     """A plain reduction over several axes splits none of them: the backend supports
     one split reduction dim, and combining partial results across cores for
@@ -432,6 +438,25 @@ def _multi_axis_reduction_unsplit(
     return ConstraintResult()
 
 
+def _restickify_padding_unsplit(
+    node: SplitHolder, frame: DivisionFrame
+) -> ConstraintResult:
+    """The stick dim of an unaligned restickify stays on one core: a single-input
+    pointwise copy that changes the stick, whose stick var's element extent is not a
+    whole number of sticks."""
+    if len(frame.input_tds) != 1 or not is_restickify_coords(
+        frame.input_tds[0].device_coords, frame.output_td.device_coords
+    ):
+        return ConstraintResult()
+    return ConstraintResult(
+        blocked={
+            dim
+            for dim, stick_size in frame.stick_vars.items()
+            if concretize_expr(frame.it_space[dim]) % stick_size
+        }
+    )
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -440,6 +465,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: _multi_axis_reduction_unsplit,
+    Restriction.RESTICKIFY_PADDING_UNSPLIT: _restickify_padding_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
     Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: _keep_by_index_search_unsplit,
@@ -459,7 +485,7 @@ FACT_RULES: dict[PortFact, SplitRule] = {
 }
 
 
-def frame_from_node(node: ComputeNode) -> DivisionFrame | None:
+def frame_from_node(node: SplitHolder) -> DivisionFrame | None:
     """The frame a node was built to be judged in, ``None`` for a node the
     work-division pass never divides."""
     if node.input_deps is None or node.output_dep is None:
@@ -474,7 +500,7 @@ def frame_from_node(node: ComputeNode) -> DivisionFrame | None:
 
 
 def splits_while_stuck(
-    node: ComputeNode, flag: Restriction, frame: DivisionFrame | None = None
+    node: SplitHolder, flag: Restriction, frame: DivisionFrame | None = None
 ) -> ConstraintResult:
     """The split domains ``flag`` forces on ``node`` while its sticks are as they
     are. Empty when the node's class does not carry the flag. ``frame`` defaults to
@@ -487,7 +513,7 @@ def splits_while_stuck(
 
 
 def splits_for_port_fact(
-    node: ComputeNode, fact: PortFact, frame: DivisionFrame | None = None
+    node: SplitHolder, fact: PortFact, frame: DivisionFrame | None = None
 ) -> ConstraintResult:
     """The split domains the rule of ``fact`` forces on ``node``, empty when no port
     of the node carries the fact."""
@@ -497,11 +523,13 @@ def splits_for_port_fact(
     return rule(node, _frame_or_default(node, frame))
 
 
-def _ports(node: ComputeNode) -> tuple[InPort | OutPort, ...]:
+def _ports(node: SplitHolder) -> tuple[InPort | OutPort, ...]:
+    if isinstance(node, Restickify):
+        return ()
     return (*node.in_ports(), node.out)
 
 
-def _frame_or_default(node: ComputeNode, frame: DivisionFrame | None) -> DivisionFrame:
+def _frame_or_default(node: SplitHolder, frame: DivisionFrame | None) -> DivisionFrame:
     if frame is not None:
         return frame
     default = frame_from_node(node)
@@ -509,7 +537,7 @@ def _frame_or_default(node: ComputeNode, frame: DivisionFrame | None) -> Divisio
     return default
 
 
-def node_rules(node: ComputeNode) -> list[tuple[str, PortFact | Restriction]]:
+def node_rules(node: SplitHolder) -> list[tuple[str, PortFact | Restriction]]:
     """Every rule that applies to ``node``, with its name: the flags of its class
     that carry a split rule, then the facts its ports carry that name one."""
     return [
@@ -523,7 +551,7 @@ def node_rules(node: ComputeNode) -> list[tuple[str, PortFact | Restriction]]:
 
 
 def splits_by_rule(
-    node: ComputeNode, rule: PortFact | Restriction, frame: DivisionFrame | None = None
+    node: SplitHolder, rule: PortFact | Restriction, frame: DivisionFrame | None = None
 ) -> ConstraintResult:
     """The split domains one of ``node_rules`` forces."""
     if isinstance(rule, Restriction):
@@ -532,7 +560,7 @@ def splits_by_rule(
 
 
 def node_constraint_results(
-    node: ComputeNode, frame: DivisionFrame
+    node: SplitHolder, frame: DivisionFrame
 ) -> Iterator[tuple[str, ConstraintResult]]:
     """Every rule that applies to ``node`` against ``frame``, each with its name."""
     for name, rule in node_rules(node):
