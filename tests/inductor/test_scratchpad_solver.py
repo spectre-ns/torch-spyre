@@ -371,12 +371,15 @@ class TestRelayoutTripMultiplier(TestCase):
 
 
 def _relayout_candidate_costs(place_parent_in_body):
-    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
-    geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
-    parent has no loop membership; it is placed in a 4-trip body or at top level.
+    """The builder's real relayout edge read on one parent/consumer edge, with
+    every geometry gate stubbed to admit one candidate whose pair cost is 10 ns.
+    The parent has no loop membership; it is placed in a 4-trip body or at top
+    level.
     """
+    from torch_spyre._inductor.cost_model import CostParams
     from torch_spyre._inductor.loop_node import LoopNode
-    from torch_spyre._inductor.scratchpad import allocator as allocator_module
+    from torch_spyre._inductor.scratchpad.sog import relayout_edges
+    from torch_spyre._inductor.scratchpad.sog.solve_facts import RelayoutPricing
 
     def op(name):
         return types.SimpleNamespace(
@@ -411,8 +414,13 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivision(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
-    allocator._decides_lx_relayouts = True
+    reader = object.__new__(relayout_edges._RelayoutReader)
+    reader.lowering = None
+    reader.pricing = RelayoutPricing(2**20, {}, CostParams())
+    reader.program = program
+    reader.op_by_name = {"parent": parent, "consumer": consumer}
+    reader.divisions = {"parent": [division], "consumer": [division]}
+    reader.prep_cache = {}
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
@@ -426,33 +434,14 @@ def _relayout_candidate_costs(place_parent_in_body):
     }
     views = iter([[(source, False, True)], [(destination, False, True)]])
     with (
-        config.patch(
-            {
-                "lx_solver_relayout": True,
-                "ktir_emitter": False,
-                "lx_solver_relayout_groups_per_edge": 0,
-            }
-        ),
-        mock.patch.multiple(allocator_module, **patches),
+        config.patch(lx_solver_relayout_groups_per_edge=0),
+        mock.patch.multiple(relayout_edges, **patches),
         mock.patch.object(
-            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
+            relayout_edges, "views_for_divisions", side_effect=lambda *a: next(views)
         ),
     ):
-        relayouts = allocator._cd_parent_relayouts(
-            None,
-            consumer,
-            [division],
-            ["parent"],
-            {"parent": [division]},
-            {"parent": parent},
-            {},
-            {"parent": None},
-            carry_writers={},
-            pair_costs={},
-            view_groups={},
-            program=program,
-        )
-    return [candidate.cost_ns for candidate in relayouts["parent"]]
+        edge = reader._edge(consumer, "parent")
+    return [option.cost_ns for option in edge.options]
 
 
 def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():

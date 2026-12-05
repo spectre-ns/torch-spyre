@@ -69,6 +69,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     stick_axis,
     stick_host_dim,
 )
+from torch_spyre._inductor.scratchpad.sog.relayout_edges import read_relayout_edges
 from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveReadOptions
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
@@ -264,7 +265,7 @@ class _Build:
                 drain_plans=drain_plans,
                 program=program,
             )
-        self._set_division_menus()
+        self._set_division_menus(program)
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
@@ -427,7 +428,7 @@ class _Build:
                     # address before the drain reads it.
                     storage.live_until = len(self.graph.order) - 1
 
-    def _set_division_menus(self) -> None:
+    def _set_division_menus(self, program: LoopProgram) -> None:
         if self.menus is None:
             return
         entry_of: dict[str, OpNode | Restickify] = {**self.node_of, **self.step_of}
@@ -438,6 +439,18 @@ class _Build:
             self.graph.solve.pairs = read_division_pairs(
                 self.lowering, menus, self.graph.solve
             )
+            if (
+                self.solve is not None
+                and self.solve.decides_lx_relayouts
+                and self.solve.relayout_pricing is not None
+            ):
+                self.graph.solve.relayouts = read_relayout_edges(
+                    self.lowering,
+                    menus,
+                    self.graph.solve,
+                    self.solve.relayout_pricing,
+                    program=program,
+                )
 
     def _set_lifetimes(self) -> None:
         """Record where a lifetime is not first write to last read: a graph input

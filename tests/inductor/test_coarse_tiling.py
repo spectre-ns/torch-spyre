@@ -8780,7 +8780,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         divisions = {op.name: [CoreDivision(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
-            patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
             # The program reads each op's accesses through its own import.
             patch.object(
                 loop_queries_module, "op_read_writes", side_effect=read_writes
