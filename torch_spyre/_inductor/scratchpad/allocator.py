@@ -112,7 +112,7 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
 from torch_spyre._inductor.scratchpad.exhaustive_search import (
     ExhaustiveSearchSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
@@ -922,7 +922,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         Args:
             layout_planning: Class of a core-division-aware solver or solver
                 family -- the OR-Tools ``OrToolsFamily`` (ILP),
-                ``SaCoOptimizingSolver``, or ``ExhaustiveSearchSolver.wrapping`` a
+                ``SAFamily``, or ``ExhaustiveSearchSolver.wrapping`` a
                 placement-only solver (DFS). This allocator drives the *joint*
                 entry point, so it needs a solver family or the
                 ``CoreDivisionLayoutSolver`` interface rather than a plain
@@ -1226,10 +1226,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     bundle_cost_terms(inputs),
                     result,
                     _COST_PARAMS,
-                    {}
+                    self._solve_stats(solver).get("off_expression_ns", {})
                     if isinstance(solver, BufferedFamily)
                     else solver.off_expression_ns(),
-                    None if isinstance(solver, BufferedFamily) else solver.score_ns(),
+                    self._solve_stats(solver).get("score_ns")
+                    if isinstance(solver, BufferedFamily)
+                    else solver.score_ns(),
                     context=context,
                     core_tiebreak=core_tiebreak,
                 ),
@@ -2758,7 +2760,7 @@ def select_allocator() -> ScratchpadAllocator:
       instance that solves for LX placement only.
     * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
       instance. ``"simulated_annealing"`` is served by
-      :class:`SaCoOptimizingSolver`, the joint work-division + LX engine.
+      :class:`SAFamily`, the joint work-division + LX engine.
       Otherwise a core-division-capable factory (currently only ``"cpsat"``, and
       only when ortools is available) is used directly; every other factory
       would need to be wrapped in an :class:`ExhaustiveSearchSolver` that does
@@ -2803,9 +2805,7 @@ def select_allocator() -> ScratchpadAllocator:
 
     if config.co_optimizing_lx_planning:
         if config.layout_solver == "simulated_annealing":
-            return CoOptimizingAllocator(
-                layout_planning=SaCoOptimizingSolver, size=size
-            )
+            return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
         if not solver_cls.chooses_core_divisions():
             if not config.allow_exhaustive_search:
                 raise ValueError(
