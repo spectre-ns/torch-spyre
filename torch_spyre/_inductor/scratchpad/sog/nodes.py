@@ -355,7 +355,8 @@ class ComputeNode(OpNode):
     RESTRICTIONS: ClassVar[Restriction]
     # What holds for every op kind, so no subclass lists it.
     COMMON_RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.ALIGNED_OWNERSHIP
+        Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
         | Restriction.OVERLAPPING_WINDOW_UNSPLIT
         | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
@@ -521,7 +522,6 @@ class MatmulNode(ComputeNode):
     RESTRICTIONS = (
         Restriction.WHOLE_STICKS
         | Restriction.MATMUL_STICKS
-        | Restriction.PADDED_REDUCTION_UNSPLIT
         | Restriction.ENCODED_K_UNSPLIT
     )
     x: InPort
@@ -551,9 +551,7 @@ class MatmulNode(ComputeNode):
 # The reductions with a class of their own have their own blocking or combine rules,
 # so the rule for plain reductions does not apply to them: they take these, and
 # ReductionNode adds that rule.
-STRUCTURED_REDUCTION_RESTRICTIONS = (
-    Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT
-)
+STRUCTURED_REDUCTION_RESTRICTIONS = Restriction.WHOLE_STICKS
 
 
 @dataclass(eq=False, kw_only=True)
