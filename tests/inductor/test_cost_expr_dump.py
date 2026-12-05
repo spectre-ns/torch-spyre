@@ -26,6 +26,7 @@ from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
+from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
@@ -125,7 +126,7 @@ def test_record_evaluates_every_term_under_the_solved_plan():
         (["P"], 4000 * (1 - p.sym_is_lx)),
         (["C"], 2000 * (1 - c.sym_is_lx)),
     ]
-    cost_expr = spill + copy.cost_term()
+    cost_expr = spill + relayout_charge(copy)
     rec = cost_expr_record(cost_expr, bundle_terms, [p, c, copy], CostParams())
     assert rec["buffers"] == ["P", "C"]
     assert [b["value_ns"] for b in rec["bundles"]] == [0.0, 0.0]
