@@ -8672,31 +8672,54 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     machinery, following this module's existing mock conventions.
     """
 
-    def test_drain_lifetime_extension_reaches_graph_exit(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _drain_lifetime_end_overrides,
+    @staticmethod
+    def _held_graph(end_override, operation_count, *, collective=None):
+        from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+        from torch_spyre._inductor.scratchpad.sog.solve_facts import (
+            BufferFacts,
+            SolveFacts,
         )
 
-        plan = SimpleNamespace(storage_name="buf2", collective=None)
-        overrides = {"buf2": 3, "other": 9}
-        _drain_lifetime_end_overrides(overrides, {"buf2": plan}, 7)
-        self.assertEqual(overrides, {"buf2": 7, "other": 9})
+        return SpyreOptimizationGraph(
+            solve=SolveFacts(
+                buffers={
+                    "buf2": BufferFacts(
+                        tick=0,
+                        end_override=end_override,
+                        drain_held=collective is None,
+                    ),
+                    "other": BufferFacts(tick=1, end_override=9),
+                },
+                operation_count=operation_count,
+            )
+        )
+
+    def test_drain_lifetime_extension_reaches_graph_exit(self):
+        from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
+            widened_end_overrides,
+        )
+
+        self.assertEqual(
+            widened_end_overrides(self._held_graph(3, 7), with_drains=True),
+            {"buf2": 7, "other": 9},
+        )
         # max(): a later shorter measurement never shrinks a longer end.
-        _drain_lifetime_end_overrides(overrides, {"buf2": plan}, 5)
-        self.assertEqual(overrides["buf2"], 7)
+        self.assertEqual(
+            widened_end_overrides(self._held_graph(7, 5), with_drains=True)["buf2"], 7
+        )
 
     def test_collective_drain_keeps_the_storage_lifetime(self):
         """The collective reads the storage after the drain, so the storage's
         own lifetime already covers the drain; extending it to the graph exit
         would hold every layer's carry in LX until the last layer."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _drain_lifetime_end_overrides,
+        from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
+            widened_end_overrides,
         )
 
-        plan = SimpleNamespace(storage_name="buf2", collective=_SentinelOp("ar"))
-        overrides = {"buf2": 3}
-        _drain_lifetime_end_overrides(overrides, {"buf2": plan}, 7)
-        self.assertEqual(overrides, {"buf2": 3})
+        graph = self._held_graph(3, 7, collective=_SentinelOp("ar"))
+        self.assertEqual(
+            widened_end_overrides(graph, with_drains=True), {"buf2": 3, "other": 9}
+        )
 
     def test_drain_lifetime_extension_rejects_stale_in_place_handoff(self):
         """A post-loop reader cannot reuse a carry kept live for its drain."""
@@ -8708,6 +8731,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivision,
             _check_in_place_relationships,
+        )
+        from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+        from torch_spyre._inductor.scratchpad.sog.solve_facts import (
+            BufferFacts,
+            SolveFacts,
+        )
+        from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
+            in_place_candidates,
         )
 
         ops = [
@@ -8761,27 +8792,34 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             ),
             patch.object(
                 allocator_module,
-                "mem_usage_by_buf",
-                return_value={
-                    name: {"size": 128, "op_inputs": reads}
-                    for name, reads in inputs.items()
-                },
-            ),
-            patch.object(
-                allocator,
-                "_op_inputs_good_for_lx_inplace",
+                "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
-            ),
-            patch.object(
-                allocator, "_residency_by_buf", return_value=dict.fromkeys(by_name)
             ),
             patch.object(allocator, "_parent_residency_edges", return_value={}),
             patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
-            in_place = allocator._determine_in_place_division_invariant(
-                graph, program=LoopProgram(graph.operations, input_names=())
+            uses = utils_module.calculate_liveness(graph)
+            # The candidates the read gives before any drain extends a lifetime.
+            candidates = {"reader": ("carry",), "tail": ("reader",)}
+            allocator._optimization_graph = SpyreOptimizationGraph(
+                solve=SolveFacts(
+                    buffers={
+                        op.name: BufferFacts(
+                            tick=tick,
+                            uses=tuple(uses[op.name]),
+                            read_names=tuple(inputs[op.name]),
+                            size=128,
+                            drain_held=op.name == "carry",
+                            in_place_parents=candidates.get(op.name, ()),
+                        )
+                        for tick, op in enumerate(ops)
+                    },
+                    output_names=frozenset(["carry", "tail"]),
+                    operation_count=len(ops),
+                )
             )
+            in_place = in_place_candidates(allocator._optimization_graph)
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
                 graph,
@@ -8796,48 +8834,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["carry"].end_time, len(ops))
         self.assertEqual(buffers["reader"].in_place_parents, [])
         self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
-
-    def test_in_place_division_invariant_rejects_a_stale_program(self):
-        """The site checks its program: an op inserted after the program was
-        built raises, naming the site, instead of pricing the old graph."""
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
-        )
-
-        ops = [_LoopOp("a"), _LoopOp("b")]
-        graph = SimpleNamespace(operations=ops, graph_input_names=[])
-        program = LoopProgram(graph.operations, input_names=())
-        ops.insert(1, _LoopOp("x"))
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
-        with (
-            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
-            self.assertRaisesRegex(
-                RuntimeError, "_determine_in_place_division_invariant.*stale"
-            ),
-        ):
-            allocator._determine_in_place_division_invariant(graph, program=program)
-
-    def test_generate_buffers_rejects_a_stale_program(self):
-        """The placement path's site checks its program before reading uses."""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-
-        ops = [_LoopOp("a"), _LoopOp("b")]
-        graph = SimpleNamespace(operations=ops, graph_input_names=[])
-        program = LoopProgram(graph.operations, input_names=())
-        ops.insert(1, _LoopOp("x"))
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, size=4096)
-        with (
-            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
-        ):
-            allocator._generate_buffers(graph, program=program)
 
     def test_build_cd_bound_buffers_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading
@@ -9941,13 +9937,13 @@ class TestHoistedInputClone(unittest.TestCase):
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
         from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
+        )
+        from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
+            handoff_child_start,
+            handoff_parent_end,
+            inplace_edge_ok,
         )
 
         dep = namedtuple("dep", ["name"])
@@ -9993,15 +9989,15 @@ class TestHoistedInputClone(unittest.TestCase):
                         LoopProgram(graph)
                     )
                 last_reader = ops[lifetimes["x"][-1]]
-                edge = ScratchpadAllocator._inplace_edge_ok(
+                edge = inplace_edge_ok(
                     child_pointwise_inputs=["x"],
                     parent_name="x",
                     child_device_layout=layout,
                     parent_device_layout=layout,
-                    child_start=_handoff_child_start(
+                    child_start=handoff_child_start(
                         last_reader.name, lifetimes, starts
                     ),
-                    parent_end=_handoff_parent_end("x", lifetimes, ends),
+                    parent_end=handoff_parent_end("x", lifetimes, ends),
                     child_size_per_core=2048,
                     parent_size_per_core=2048,
                 )

@@ -669,9 +669,16 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.object(allocator_module, "in_place_candidates"),
         mock.patch.multiple(
             allocator,
-            _determine_in_place_division_invariant=MagicMock(),
+            _relayout_plans_for_solve=MagicMock(return_value=[]),
+            # The candidates come from the optimization graph, not the menus.
+            _build_optimization_graph=MagicMock(
+                side_effect=lambda *_: setattr(
+                    allocator, "_optimization_graph", MagicMock()
+                )
+            ),
             _division_map=calls.divide,
             _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),
