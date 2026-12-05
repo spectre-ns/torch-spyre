@@ -211,7 +211,7 @@ the same inputs and the same cost model:
   traffic alone — and falls back to a lexicographic traffic-first ladder when no usable
   expression reaches it (see
   [OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for both objectives).
-- **`SaCoOptimizingSolver`** (`config.layout_solver = "simulated_annealing"` with
+- **`SAFamily`** (`config.layout_solver = "simulated_annealing"` with
   `co_optimizing_lx_planning`) anneals a single joint state heuristically. The state is the pair
   `(pi, W)`: the LX layout permutation `pi` (held in a composed `PermutationBasedLayoutSolver`)
   and the division vector `W`, one candidate-menu index per buffer. It seeds every buffer at
