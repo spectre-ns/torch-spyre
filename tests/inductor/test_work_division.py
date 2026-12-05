@@ -96,9 +96,10 @@ from torch_spyre._inductor.scratchpad.allocator import (
     CoreDivision,
     ScratchpadAllocator,
 )
-from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+from torch_spyre._inductor.scratchpad.simulated_annealing import (
+    SimulatedAnnealingLayoutSolver,
+)
 from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -211,7 +212,7 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 
 # A solver class for allocator tests that never solve: never built, only asked
 # for its capabilities.
-_UNBUILT_SOLVER = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)
+_UNBUILT_SOLVER = SimulatedAnnealingLayoutSolver
 
 
 def _isym(name):
@@ -305,7 +306,7 @@ def _residency_graph(producer, output_names=()):
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
     def setUp(self):
-        self.allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        self.allocator = ScratchpadAllocator(SimulatedAnnealingLayoutSolver, 2**20)
 
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
         from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
@@ -5270,9 +5271,9 @@ class TestDeferredWorkDivision(unittest.TestCase):
 
     def test_solve_decides_work_division_matches_select_allocator(self):
         """The predicate holds exactly where ``select_allocator`` builds a
-        ``CoOptimizingAllocator`` that chooses every split itself: not the
-        pruned exhaustive search, which seeds its menus from the committed
-        split, and never when LX planning is off or the config is refused."""
+        ``CoOptimizingAllocator`` that chooses every split itself, and never
+        when LX planning is off, the solver is unavailable or the config is
+        refused."""
         from torch_spyre._inductor.scratchpad.sog import ortools_family
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
@@ -5280,29 +5281,27 @@ class TestDeferredWorkDivision(unittest.TestCase):
         ortools_states = (
             (False, True) if ortools_family.cp_model is not None else (False,)
         )
-        solvers = ("greedy", "bestfit", "firstfit", "simulated_annealing", "cpsat")
+        solvers = ("simulated_annealing", "cpsat")
         cases = itertools.product(
             (True, False),
             (True, False),
-            # "bogus" is unknown: select_allocator's ValueError to raise.
-            (*solvers, "bogus"),
-            (True, False),
+            # The solvers that are no longer selectable, and an unknown one:
+            # select_allocator's ValueError to raise.
+            (*solvers, "greedy", "bestfit", "firstfit", "bogus"),
             ortools_states,
         )
-        for lx_planning, co_optimizing, solver, exhaustive, ortools in cases:
+        for lx_planning, co_optimizing, solver, ortools in cases:
             with (
                 self.subTest(
                     lx_planning=lx_planning,
                     co_optimizing=co_optimizing,
                     solver=solver,
-                    allow_exhaustive_search=exhaustive,
                     ortools=ortools,
                 ),
                 allocator_module.config.patch(
                     lx_planning=lx_planning,
                     co_optimizing_lx_planning=co_optimizing,
                     layout_solver=solver,
-                    allow_exhaustive_search=exhaustive,
                     _cpsat_warn_on_cost_expr=False,
                 ),
                 ExitStack() as stack,
@@ -5314,11 +5313,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 except ValueError:
                     # Refused: the compile fails and nothing is planned.
                     allocator = None
-                expected = (
-                    lx_planning
-                    and isinstance(allocator, CoOptimizingAllocator)
-                    and not allocator.prune
-                )
+                expected = lx_planning and isinstance(allocator, CoOptimizingAllocator)
                 self.assertEqual(
                     allocator_module.solve_decides_work_division(), expected
                 )
