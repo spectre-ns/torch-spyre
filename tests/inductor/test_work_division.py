@@ -169,7 +169,6 @@ from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
     ConstraintResult,
     WorkDivConstraintContext,
-    aligned_ownership_split_domains,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
     direct_read_source_stick_split_domains,
@@ -965,6 +964,10 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                     collect_work_division_constraints(context)
 
 
+def _aligned_ownership(ctx):
+    return splits_while_stuck(_rule_node(), Restriction.ALIGNED_OWNERSHIP, ctx)
+
+
 class TestAlignedOwnershipSplitDomains(unittest.TestCase):
     def _context(self, source_shape, source_index):
         rows, cols = _isym("d0"), _isym("d1")
@@ -991,13 +994,13 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
             (2, 64),
             lambda d0, d1: 64 * ModularIndexing(d0, 1, 2) + ModularIndexing(d1, 1, 64),
         )
-        result = aligned_ownership_split_domains(ctx)
+        result = _aligned_ownership(ctx)
         self.assertEqual(result.allowed_splits[rows], frozenset({1, 3, 6}))
         self.assertFalse(result.blocked)
 
     def test_affine_read_leaves_rows_unconstrained(self):
         ctx, rows = self._context((6, 128), lambda d0, d1: 128 * d0 + d1)
-        result = aligned_ownership_split_domains(ctx)
+        result = _aligned_ownership(ctx)
         self.assertNotIn(rows, result.allowed_splits)
 
 
@@ -1848,7 +1851,7 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             reduction_vars=[k],
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _aligned_ownership(ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         # Matching physical row order must not ban a one-core matmul.
@@ -1857,14 +1860,14 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             _fixed_tiled_layout((2, 4, 64)),
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _aligned_ownership(ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         ctx.output_td = output
         # Non-matmuls retain the same contiguous-ownership split domain.
         ctx.op = _computed_buffer((8, 64))
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _aligned_ownership(ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         # One row segment remains unrestricted, including a one-core matmul.
@@ -1875,7 +1878,7 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             (rows, k),
             element_arrangement=ElementArrangement.FP32_TO_DL16,
         )
-        self.assertNotIn(rows, aligned_ownership_split_domains(ctx).allowed_splits)
+        self.assertNotIn(rows, _aligned_ownership(ctx).allowed_splits)
 
 
 class TestWorkDivisionSplitLegality(unittest.TestCase):
@@ -2443,6 +2446,7 @@ class TestPaddedReductionUnsplit(unittest.TestCase):
             sog_rules.node_rules(_rule_node()),
             [
                 ("PADDED_REDUCTION_UNSPLIT", Restriction.PADDED_REDUCTION_UNSPLIT),
+                ("ALIGNED_OWNERSHIP", Restriction.ALIGNED_OWNERSHIP),
                 (
                     "MULTI_AXIS_REDUCTION_UNSPLIT",
                     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
