@@ -69,7 +69,7 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
     OutPort,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.scratchpad.sog import read_back_allocation
+from torch_spyre._inductor.scratchpad.sog import decode_solution
 from torch_spyre._inductor.scratchpad.sog.nodes import ComputeNode, OpaqueNode
 from torch_spyre._inductor.scratchpad.sog.steps import Relayout
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
@@ -961,16 +961,16 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         out-of-step group is ``apply_tilings`` itself. The tiling is forced where
         the solve's plan is read onto the graph, so the graph's cuts follow it.
         """
-        read_buffer = read_back_allocation._read_buffer
+        read_decision = decode_solution._read_decision
 
-        def tiled_d0(entry, buffer, alignment):
-            tiled = read_buffer(entry, buffer, alignment)
+        def tiled_d0(entry, decision):
+            tiled = read_decision(entry, decision)
             if not isinstance(entry, ComputeNode):
                 return tiled
             entry.tiling = _D0_BY_4
             return True
 
-        with patch.object(read_back_allocation, "_read_buffer", tiled_d0):
+        with patch.object(decode_solution, "_read_decision", tiled_d0):
             return self._compile(fn, args)
 
     def _assert_group_split(self, fn):
