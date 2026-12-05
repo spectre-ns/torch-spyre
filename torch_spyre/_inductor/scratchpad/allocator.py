@@ -32,6 +32,7 @@ from torch_spyre._inductor.work_division import (
     OpSplitSpace,
     build_op_split_space,
     divide_deferred_ops,
+    has_work_div_hint,
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
@@ -98,16 +99,8 @@ from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
     widened_end_overrides,
     widened_start_overrides,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
-    FirstFitLayoutSolver,
-)
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
-)
-from torch_spyre._inductor.scratchpad.exhaustive_search import (
-    ExhaustiveSearchSolver,
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
@@ -1844,7 +1837,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
 
 def _cpsat_solver_class() -> Any:
-    """``OrToolsFamily``, or ``GreedyLayoutSolver`` when ortools is unavailable.
+    """``OrToolsFamily``, or ``SAFamily`` when ortools is unavailable.
 
     Resolved to a class once, when the allocator is selected, so the
     capabilities the allocator asks of it are the chosen solver's.
@@ -1860,18 +1853,13 @@ def _cpsat_solver_class() -> Any:
         logger,
         "cpsat_unavailable",
         "cpsat layout solver unavailable (%s); falling back to the "
-        "default greedy allocator.",
+        "simulated_annealing family.",
         ortools_family._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
     )
-    return GreedyLayoutSolver
+    return SAFamily
 
 
-_PLACEMENT_SOLVERS: dict[str, type[MemoryPlanSolver]] = {
-    "greedy": GreedyLayoutSolver,
-    "bestfit": BestFitLayoutSolver,
-    "firstfit": FirstFitLayoutSolver,
-    "simulated_annealing": SimulatedAnnealingLayoutSolver,
-}
+_LAYOUT_SOLVERS = ("cpsat", "simulated_annealing")
 
 
 def select_allocator() -> ScratchpadAllocator:
@@ -1882,36 +1870,34 @@ def select_allocator() -> ScratchpadAllocator:
     config:
 
     * Without ``co_optimizing_lx_planning``, returns a :class:`ScratchpadAllocator`
-      instance that solves for LX placement only.
+      instance that solves for LX placement only: OR-Tools for ``"cpsat"``, and
+      :class:`SimulatedAnnealingLayoutSolver` for ``"simulated_annealing"``.
     * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
-      instance. ``"simulated_annealing"`` is served by
-      :class:`SAFamily`, the joint work-division + LX engine.
-      Otherwise a core-division-capable factory (currently only ``"cpsat"``, and
-      only when ortools is available) is used directly; every other factory
-      would need to be wrapped in an :class:`ExhaustiveSearchSolver` that does
-      an exhaustive search of all the core division options -- allowed only
-      when ``allow_exhaustive_search`` is set, else this raises ``ValueError``.
+      instance: :class:`SAFamily`, the joint work-division + LX engine, for
+      ``"simulated_annealing"``, and the OR-Tools family for ``"cpsat"``.
 
-    The annealer is deliberately not wrapped in :class:`ExhaustiveSearchSolver`:
-    that wrapper solves the layout once per enumerated division candidate, so
-    nesting a full anneal there would cost one anneal per candidate. It is also a
-    separate class from :class:`SimulatedAnnealingLayoutSolver` rather than one
-    class in two modes (unlike the cpsat pair, where the same solver simply does
-    less work): the layout-only annealer stays a usable
+    ``"cpsat"`` without ortools is served as ``"simulated_annealing"``: the SA
+    family when co-optimizing, the layout-only annealer otherwise.
+
+    The annealer is a separate class from :class:`SimulatedAnnealingLayoutSolver`
+    rather than one class in two modes (unlike the cpsat pair, where the same solver
+    simply does less work): the layout-only annealer stays a usable
     :class:`MemoryPlanSolver`, while the joint engine composes the same packer
     and adds the division moves. Do not merge them.
     """
     size = _lx_planning_size()
 
+    if config.layout_solver not in _LAYOUT_SOLVERS:
+        raise ValueError(
+            f"Invalid layout_solver config option '{config.layout_solver}': "
+            "expected 'cpsat' or 'simulated_annealing'."
+        )
     if config.layout_solver == "cpsat":
         solver_cls = _cpsat_solver_class()
+        if solver_cls is SAFamily and not config.co_optimizing_lx_planning:
+            solver_cls = SimulatedAnnealingLayoutSolver
     else:
-        try:
-            solver_cls = _PLACEMENT_SOLVERS[config.layout_solver]
-        except KeyError:
-            raise ValueError(
-                f"Invalid layout_solver config option '{config.layout_solver}'."
-            )
+        solver_cls = SimulatedAnnealingLayoutSolver
 
     # LxContextSwitchingPass replaces PR3683's blanket "never pin a buffer to
     # LX across an extern kernel" guard with a real fix (bracket the risky
@@ -1929,31 +1915,8 @@ def select_allocator() -> ScratchpadAllocator:
     )
 
     if config.co_optimizing_lx_planning:
-        if config.layout_solver == "simulated_annealing":
+        if solver_cls is SAFamily or config.layout_solver == "simulated_annealing":
             return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
-        if not solver_cls.chooses_core_divisions():
-            if not config.allow_exhaustive_search:
-                raise ValueError(
-                    f"co_optimizing_lx_planning=True with layout_solver="
-                    f"'{config.layout_solver}' has no core-division-capable "
-                    "solver to co-optimize with (this requires layout_solver="
-                    "'cpsat' with ortools installed, or "
-                    "layout_solver='simulated_annealing'); the only way to "
-                    "proceed is to fall back to ExhaustiveSearchSolver, an "
-                    "expensive DFS over core-division candidates. Set "
-                    "allow_exhaustive_search=True (or "
-                    "ALLOW_EXHAUSTIVE_SEARCH=1) to allow that fallback, or "
-                    "set co_optimizing_lx_planning=False (or "
-                    "CO_OPTIMIZING_LX_PLANNING=0) to avoid it."
-                )
-            return CoOptimizingAllocator(
-                layout_planning=ExhaustiveSearchSolver.wrapping(solver_cls),
-                size=size,
-                prune=True,
-                post_optimization_passes=post_optimization_passes,
-            )
-        # chooses_core_divisions() holds exactly for CoreDivisionLayoutSolver
-        # subclasses (MemoryPlanSolver.__init_subclass__ checks it).
         return CoOptimizingAllocator(
             layout_planning=solver_cls,
             size=size,
@@ -1972,21 +1935,46 @@ def solve_decides_work_division() -> bool:
     enumerate, so work division can be left to it (``defer_work_division``).
 
     True exactly when :func:`select_allocator` builds a
-    :class:`CoOptimizingAllocator` with a native core-division engine: simulated
-    annealing, or CP-SAT with ortools. Keep the two in step. The pruned
-    exhaustive search is excluded, because it seeds its menus from the committed
-    split (``_seed_splits``), and so is every placement-only allocator, which
-    keeps the committed split as it is.
+    :class:`CoOptimizingAllocator`: simulated annealing, or CP-SAT, which falls
+    back to simulated annealing without ortools.
+    Every placement-only allocator keeps the committed split as it is.
     """
     if not (config.lx_planning and config.co_optimizing_lx_planning):
         return False
     if config.layout_solver == "simulated_annealing":
         return True
-    if config.layout_solver == "cpsat":
-        return _cpsat_solver_class().chooses_core_divisions()
-    solver_cls = _PLACEMENT_SOLVERS.get(config.layout_solver)
-    # An unknown solver is select_allocator's error to raise, not this one's.
-    return solver_cls is not None and solver_cls.chooses_core_divisions()
+    return config.layout_solver == "cpsat"
+
+
+def work_div_hinted_op_names(graph: GraphLowering) -> list[str]:
+    """Names of the ops that carry a user ``spyre_hint(work_div=...)``, in
+    program order."""
+    return [
+        op.get_name()
+        for op in graph.operations
+        if has_work_div_hint(op)  # type: ignore[arg-type]
+    ]
+
+
+def no_lx_plan_message(reason: str, graph: GraphLowering) -> str:
+    """The warning for a solve that gave no plan: the reason, and the ops whose
+    user hints the solve had to honour."""
+    message = f"LX planning found no plan ({reason}); every buffer stays in HBM."
+    hinted = work_div_hinted_op_names(graph)
+    if hinted:
+        message += (
+            " Ops with user work_div hints, which may be what made the model "
+            f"infeasible: {', '.join(hinted)}."
+        )
+    return message
+
+
+def plan_nothing(graph: GraphLowering, reason: str) -> None:
+    """Warn that LX planning has no plan, then leave every buffer in HBM, the plan
+    that is always correct, and divide the ops whose division was left to the
+    solve."""
+    logger.warning(no_lx_plan_message(reason, graph))
+    divide_deferred_ops(graph)
 
 
 def scratchpad_planning(
@@ -2015,25 +2003,5 @@ def scratchpad_planning(
     except SolveError as error:
         # Strong exception guarantee: SolveError comes from the solve, before the
         # allocator commits divisions, relayouts or addresses, and select_allocator
-        # configures no pre-passes. The graph is unchanged, so greedy placement
-        # replans it with the work divisions already committed and recollects
-        # relayout plans itself.
-        # Keep the failed allocator's post-allocation passes: select_allocator
-        # adds LxContextSwitchingPass under the same flag that lets residency skip
-        # the extern-kernel liveness guard, so dropping it would leave LX buffers
-        # unprotected across FallbackKernel calls.
-        logger.info(
-            "LX layout solve failed with layout_solver=%s (%s); falling back to "
-            "greedy LX placement with the committed work divisions",
-            config.layout_solver,
-            error,
-        )
-        # Work division may have been left to the failed solve
-        # (``defer_work_division``): divide what it left, so greedy placement
-        # plans with the splits the pass would have committed up front.
-        divide_deferred_ops(graph)
-        ScratchpadAllocator(
-            GreedyLayoutSolver,
-            size=_lx_planning_size(),
-            post_optimization_passes=allocator.post_optimization_passes,
-        ).plan_allocation(graph)
+        # configures no pre-passes, so the graph is as the solve found it.
+        plan_nothing(graph, f"layout_solver={config.layout_solver}: {error}")
