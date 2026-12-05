@@ -62,7 +62,8 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
+from torch_spyre._inductor.scratchpad import coarse_tiling
+from torch_spyre._inductor.scratchpad.sog import ortools_family
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision, SolveError
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
@@ -404,7 +405,7 @@ _CPSAT = {
 }
 
 needs_ortools = pytest.mark.skipif(
-    ilp_solver_ortools.cp_model is None,
+    ortools_family.cp_model is None,
     reason="the CP-SAT solve, which takes span-overflow tilings, needs ortools",
 )
 
@@ -431,7 +432,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
     placement, by the pass's own apply, so the compile still tiles them."""
     offered = []
 
-    def fail(solver, cost_expr):
+    def fail(allocator, solver, cost_expr):
         offered.append(
             sorted(
                 buf.name
@@ -447,9 +448,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
     with (
         config.patch(_CPSAT),
         mock.patch.object(
-            ilp_solver_ortools.CpSatLayoutSolver,
-            "plan_layout_and_core_divisions",
-            fail,
+            allocator_module.CoOptimizingAllocator, "_plan_jointly", fail
         ),
     ):
         compiled = _compile_and_check("pointwise_chain_3d")
@@ -476,10 +475,10 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
     ]
     decides = allocator_module.solve_decides_span_overflow_tiling
     for changes, with_ortools, expected in cases:
-        cp_model = ilp_solver_ortools.cp_model if with_ortools else None
+        cp_model = ortools_family.cp_model if with_ortools else None
         with (
             config.patch({**on, **changes}),
-            mock.patch.object(ilp_solver_ortools, "cp_model", cp_model),
+            mock.patch.object(ortools_family, "cp_model", cp_model),
         ):
             assert decides(SimpleNamespace()) == expected, changes
     sharded = SimpleNamespace(_spyre_sharded_placements={"x": object()})
