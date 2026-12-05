@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast, NamedTuple, Optional
 
 import sympy
+
 from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
@@ -40,7 +41,6 @@ from torch_spyre._inductor.work_division import (
     build_op_split_space,
     build_residency_edge,
     divide_deferred_ops,
-    _reduction_syms,
     _view_for_div,
 )
 from torch_spyre._inductor.errors import Unsupported
@@ -77,7 +77,10 @@ from torch_spyre._inductor.scratchpad.sog.division_inputs import (
     pending_pin_menus,
 )
 from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
+from torch_spyre._inductor.scratchpad.sog.cost import bundle_cost_terms
+from torch_spyre._inductor.scratchpad.sog.cost_inputs import CostInputs
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, Hardware
 from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
     read_back_allocation,
@@ -94,7 +97,6 @@ from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
     widened_end_overrides,
     widened_start_overrides,
 )
-from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
@@ -1037,66 +1039,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         assert isinstance(solver, CoreDivisionLayoutSolver)
-        menus = span_overflow_menus or {}
-        bufmap = {buf.name: buf for buf in solver.buffers}
-        # Built once here, not per op inside the loop below: every op's residency
-        # lookup is against this same whole-graph map, and rebuilding it per op
-        # turns an O(buffers) cost into O(ops * buffers) on the full graph.
-        default_is_lx = {name: buf.sym_is_lx for name, buf in bufmap.items()}
         pricing_ops = self._pricing_operations(graph, solver.buffers)
-        pricing_by_name = {op.get_name(): op for op in pricing_ops}
-        # The pricing view swaps a projected direct read in for its consumer
-        # (``project_transport_read_copies``). The program holds the graph's op,
-        # so a stand-in's trip is asked of the op of the same name here.
-        graph_op_by_name = {op.get_name(): op for op in graph.operations}
 
-        # Keyed by buffer name, which is what ``predict_by_bundle`` needs to match
-        # features to the ops in each estimated bundle. ``mem_usage_by_buf`` keys
-        # on ``op.name`` over ``graph.operations``, so every feature here belongs
-        # to an op the grouping will see -- a feature whose buffer is absent from
-        # ``graph.operations`` would silently drop out of the objective.
-        assert self._optimization_graph is not None
-        feature_names = [
-            output_name
-            for output_name in op_buffer_names(self._optimization_graph)
-            if isinstance(graph.get_buffer(output_name), ComputedBuffer)
-            and output_name in bufmap
-            and output_name in pricing_by_name
-        ]
-
-        from torch_spyre._inductor.cost_model import predict_bundles
-
-        # Logged, not asserted: dropping a buffer from the objective changes what
-        # the solver optimizes without failing anything, so it has to be visible,
-        # but it is not worth killing a plan over. Empty today.
-        unscored = set(feature_names) - {
-            getattr(op, "name", None) for op in graph.operations
-        }
-        if unscored:
-            logger.debug(
-                "cost objective omits %d buffer(s) absent from graph.operations: %s",
-                len(unscored),
-                sorted(unscored),
-            )
-
-        # Scored one estimated bundle at a time, not as a single whole-graph
-        # kernel: bundle membership decides input dedup, the arity derate and the
-        # underfill derate, so a graph that fuses into several kernels is
-        # mispriced when scored flat.
-        # TypeError is in the set because a cost-model branch over an undecided
-        # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
-        # rather than anything the model raises itself (issue #4233); every tiling
-        # surface that did so now skips a symbolic tile height in `cost_model`, so this
-        # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
-        # Losing the expression costs the objective, not correctness -- but it costs it
-        # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
-        # back to its lexicographic solve and `_build_score_fn` returns None, dropping
-        # the annealer to the memory-only objective. Nothing downstream reports that, so
-        # log it here -- with the traceback, since the message alone ("cannot determine
-        # truth value of Relational") names no op, bundle or term -- and honour
-        # `_cpsat_warn_on_cost_expr` as `ilp_solver_ortools._minimize_cost_expr` does.
-        # Without that escape hatch a TypeError from ordinary drift, say a signature
-        # change or a None in a term, is a silent objective loss no test can fail on.
         if (
             config.auto_coarse_tiling
             and solver.chooses_tilings()
@@ -1123,31 +1067,36 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             )
             return result
 
-        bundle_terms: list = []
         # Feature extraction runs inside the same fallback: a candidate tiling
         # can raise Unsupported (an axis with no resolvable loop variable) or
         # ValueError (candidates on an already coarse-tiled op), and either
         # costs the objective, not the compile.
+        assert self._hardware is not None and self._optimization_graph is not None
+        # TypeError is in the set because a cost-model branch over an undecided
+        # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
+        # rather than anything the model raises itself (issue #4233); every tiling
+        # surface that did so now skips a symbolic tile height in `cost_model`, so this
+        # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
+        # Losing the expression costs the objective, not correctness -- but it costs it
+        # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
+        # back to its lexicographic solve and `_build_score_fn` returns None, dropping
+        # the annealer to the memory-only objective. Nothing downstream reports that, so
+        # log it here -- with the traceback, since the message alone ("cannot determine
+        # truth value of Relational") names no op, bundle or term -- and honour
+        # `_cpsat_warn_on_cost_expr` as `ilp_solver_ortools._minimize_cost_expr` does.
+        # Without that escape hatch a TypeError from ordinary drift, say a signature
+        # change or a None in a term, is a silent objective loss no test can fail on.
+        inputs: CostInputs | None = None
         try:
-            op_features = {
-                output_name: self._extract_op_features(
-                    graph,
-                    output_name,
-                    bufmap,
-                    default_is_lx,
-                    program=program,
-                    op=pricing_by_name[output_name],
-                    stands_in_for=_stood_in_for(
-                        pricing_by_name[output_name], graph_op_by_name
-                    ),
-                    menu=menus.get(output_name),
-                )
-                for output_name in feature_names
-            }
-            bundle_terms = predict_bundles(
-                pricing_ops, op_features, params=_COST_PARAMS
+            inputs = CostInputs.from_lowering(
+                graph,
+                solver.buffers,
+                pricing_ops,
+                _COST_PARAMS,
+                program=program,
+                span_overflow_menus=span_overflow_menus,
             )
-            cost_expr = sympy.sympify(sum(term for _, term in bundle_terms))
+            cost_expr = self._hardware.cost_model(self._optimization_graph, inputs)
         except (ValueError, RuntimeError, TypeError) as e:
             logger.warning(
                 "cost objective unavailable (%s: %s); the solver falls back to its "
@@ -1158,37 +1107,24 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             )
             if not config._cpsat_warn_on_cost_expr:
                 raise
-            # Both the terms and the objective are the failed build's output, so
-            # neither is dumpable. ``cost_expr = None`` already skips the dump;
-            # clearing the terms too keeps that a local invariant rather than
-            # something a reader has to chase to the dump call below.
-            bundle_terms = []
             cost_expr = None
 
-        # One price term per relayout copy (a source and one destination view,
-        # however many consumers share it): the fitted shuffle cost of the
-        # source's chosen division, charged while the copy is resident. One
-        # RelayoutCharge node per copy, over symbols every engine binds (is_lx,
-        # division), so the objective stays self-describing and the rewrite
-        # passes never expand it. Skipped when the bundle scoring failed: the
-        # solver then runs its fallback objective, under which every copy is
-        # pinned out.
+        # Last, the tie-break: plans the terms above price equally are ranked by
+        # how many cores their ops use. Skipped when the pricing failed: the
+        # solver then runs its fallback objective.
+        core_tiebreak = None
         if cost_expr is not None:
-            for copy in sorted(
-                (b for b in solver.buffers if isinstance(b, RelayoutCopyBuffer)),
-                key=lambda b: b.name,
-            ):
-                cost_expr = cost_expr + copy.cost_term()
-            # Last, the tie-break: plans the terms above price equally are
-            # ranked by how many cores their ops use.
+            assert inputs is not None
+            bufmap = {buf.name: buf for buf in solver.buffers}
             core_tiebreak = self._idle_core_tiebreak(
-                [bufmap[name] for name in feature_names]
+                [bufmap[name] for name in inputs.op_features]
             )
             cost_expr = cost_expr + core_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
             raise AssertionError("CoOptimizingAllocator does not support LX relayout")
         if config.dump_cost_expr_file and cost_expr is not None:
+            assert inputs is not None
             # The objective as solved: its terms, the chosen symbol values and
             # the evaluated prices, for the summarize-sdsc skill.
             from torch_spyre._inductor.dump_common import (
@@ -1231,7 +1167,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 config.dump_cost_expr_file,
                 cost_expr_record(
                     cost_expr,
-                    bundle_terms,
+                    bundle_cost_terms(inputs),
                     result,
                     _COST_PARAMS,
                     solver.off_expression_ns(),
@@ -1262,81 +1198,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 for buf in buffers
                 if isinstance(buf, CoreDivisionBuffer)
             )
-        )
-
-    def _extract_op_features(
-        self,
-        graph,
-        output_name,
-        buffers,
-        is_lx,
-        *,
-        program: LoopProgram,
-        op=None,
-        stands_in_for=None,
-        menu=None,
-    ):
-        """Build symbolic OpFeatures for one ComputedBuffer op (best-effort).
-
-        Same extraction as dump_cost_model.extract_op_features, but keyed off
-        each buffer's *symbolic* core-division vars (sym_core_divs) instead of
-        concrete values, so the resulting OpFeatures can be fed to
-        predict_ops() to build a cost expression over the solver's own
-        decision variables. The extractor reads each arg's symbolic residency
-        from ``is_lx`` (built once by the caller over all of ``buffers``, not
-        per op); ``buffers`` itself supplies this op's own candidate divisions.
-
-        Candidate coarse tilings enter the same way: each tiled axis's
-        symbolic count (``sym_tile_counts``) is keyed on the op's own loop
-        variable for that axis. With no tiled candidate there are none, and the
-        extractor reads the op's committed tiling (its enclosing loops) as before.
-        An op with a span-overflow ``menu`` is priced tiled whatever
-        ``auto_coarse_tiling`` says: with its concrete tile counts when the menu
-        holds one tiling, so the expression keeps no tile-count symbol, and by
-        the same symbolic counts when it holds several.
-
-        ``program`` is the graph's; ``stands_in_for`` is the graph's op when
-        ``op`` is a pricing view's stand-in for it (see ``extract_op_features``).
-        """
-        from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.coarse_tiling import (
-            try_resolve_tile_axis_loop_vars,
-        )
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
-
-        op = graph.get_buffer(output_name) if op is None else op
-        buffer = buffers[output_name]
-        division = CoreDivision(
-            splits=buffer.sym_core_divs,
-            reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
-        )
-        ws = _work_slices(op, division)
-        sym_tiling: dict = {}
-        if menu is not None and len(menu) == 1:
-            (only,) = menu
-            loop_vars, reason = try_resolve_tile_axis_loop_vars(op, only)
-            if loop_vars is None:
-                raise Unsupported(reason)
-            for var, axis in zip(loop_vars, only.axes):
-                sym_tiling[var] = sym_tiling.get(var, 1) * axis.count
-        elif menu is not None or config.auto_coarse_tiling:
-            for (host_dim, is_reduction), symbol in buffer.sym_tile_counts.items():
-                spec = TileSpec((TileAxis(host_dim, 1, is_reduction),))
-                loop_vars, reason = try_resolve_tile_axis_loop_vars(op, spec)
-                if loop_vars is None:
-                    raise Unsupported(reason)
-                (var,) = loop_vars
-                sym_tiling[var] = sym_tiling.get(var, 1) * symbol
-        return extract_op_features(
-            op,
-            ws,
-            program=program,
-            stands_in_for=stands_in_for,
-            is_lx=is_lx,
-            sym_tiling=sym_tiling or None,
-            candidate_work_slices=[
-                _work_slices(op, candidate) for candidate in buffer.core_divisions
-            ],
         )
 
     def _finalize_lx_relayout_allocation(

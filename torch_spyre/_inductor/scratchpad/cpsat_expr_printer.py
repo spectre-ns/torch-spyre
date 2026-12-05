@@ -802,7 +802,7 @@ class _SympyExprToCpSat(Printer):
 
     def _print_RelayoutCharge(self, expr):
         """``RelayoutCharge(is_lx, division_X, price_0, ...)`` (a relayout
-        copy's ``cost_term``) -> one ``element`` lookup of X's division into the
+        copy's ``relayout_charge``) -> one ``element`` lookup of X's division into the
         price table plus a charge variable equal to that price while the copy
         is resident and 0 otherwise: two constraints per copy, against one
         boolean product per (copy, priced division) had the table been written

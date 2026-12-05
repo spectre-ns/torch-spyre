@@ -696,6 +696,8 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+    from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -716,6 +718,8 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
     solver = CpSatLayoutSolver(buffers, allocator.size)
+    allocator._hardware = SPYRE_V1
+    allocator._optimization_graph = SpyreOptimizationGraph()
     result = allocator._solve(solver, graph, program=program)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
