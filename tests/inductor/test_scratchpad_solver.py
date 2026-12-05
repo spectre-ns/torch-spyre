@@ -34,8 +34,10 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     ScratchpadAllocator,
-    _coarse_tile_loop_trip_count,
     _lx_planning_size,
+)
+from torch_spyre._inductor.scratchpad.sog.relayout_edges import (
+    _coarse_tile_loop_trip_count,
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.scratchpad.plan_solver import (

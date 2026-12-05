@@ -49,9 +49,9 @@ import torch
 
 pytest.importorskip("ortools")
 
-import torch_spyre._inductor.scratchpad.allocator as allocator_module
+import torch_spyre._inductor.scratchpad.sog.relayout_edges as relayout_edges_module
 from torch_spyre._inductor import config
-from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import sa_cooptimizer, utils
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -63,6 +63,9 @@ from sa_family_solver import SAFamilySolver
 from torch_spyre._inductor.scratchpad.sog.ortools_inputs import write_decisions
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
+from torch_spyre._inductor.scratchpad.sog.relayout_edges import (
+    relayout_consumer_costs,
+)
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
     FiredRelayoutGroup,
@@ -107,7 +110,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     an ordinary HBM read too."""
     consumer_op = SimpleNamespace(get_name=lambda: "C")
     monkeypatch.setattr(
-        allocator_module,
+        relayout_edges_module,
         "op_read_writes",
         lambda op: SimpleNamespace(
             reads=[SimpleNamespace(name="P"), SimpleNamespace(name="other")]
@@ -142,8 +145,8 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         Mock(side_effect=[10.0, 20.0]),
     )
 
-    costs = CoOptimizingAllocator._relayout_consumer_costs(
-        consumer_op, consumer_divs, "P", candidates
+    costs = relayout_consumer_costs(
+        consumer_op, consumer_divs, "P", candidates, CostParams()
     )
 
     assert costs == {0: 10.0, 1: 20.0}
@@ -198,18 +201,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
     """A sibling parent's free division keeps its group past the cap only when
     this parent is coarse-tiled, the same-tile-group case #5057 needs. Group 1
     is the costlier one, so the cap keeps it only if it is pinned."""
-    loop_member = (
-        LoopMember(
-            loop_group_id=(0,),
-            loop_count=[4],
-            loop_tiled_dims=[[]],
-            loop_tiled_reduction_dims=[[]],
-        )
-        if tiled
-        else None
-    )
-    parent_op = SimpleNamespace(loop_member=loop_member)
-    pinned = _sibling_pinned_divisions("P", parent_op, {"Q": [(0, 1)]})
+    pinned = _sibling_pinned_divisions("P", tiled, {"Q": [(0, 1)]})
     candidates = [
         _candidate("C", 0, 100, group=0, j=0),
         _candidate("C", 0, 200, group=1, j=1),

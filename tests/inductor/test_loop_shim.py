@@ -251,7 +251,7 @@ from torch._inductor.ir import Pointwise  # noqa: E402
 
 from torch_spyre._inductor import read_copy_elision, spyre_kernel  # noqa: E402
 from torch_spyre._inductor.ir import FixedTiledLayout  # noqa: E402
-from torch_spyre._inductor.scratchpad.allocator import (  # noqa: E402
+from torch_spyre._inductor.scratchpad.sog.relayout_edges import (  # noqa: E402
     _coarse_tile_loop_trip_count,
     _is_coarse_tiled,
 )

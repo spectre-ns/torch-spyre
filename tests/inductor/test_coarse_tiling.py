@@ -8628,7 +8628,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         divisions = {op.name: [CoreDivision(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
-            patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
