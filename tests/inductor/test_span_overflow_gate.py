@@ -364,6 +364,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     from types import SimpleNamespace
 
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
     from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
@@ -387,12 +388,15 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
         _get_op_name=lambda o: "pointwise",
         _solver_chooses_tilings=True,
     )
+    menus = SimpleNamespace(
+        _tilings_from_menu=True, _prescribed_ops=(), _readers_by_name={}
+    )
     with (
         config.patch({"auto_coarse_tiling": True}),
         mock.patch.object(enumerate_tilings, "enumerate_tile_options", fake_options),
         mock.patch.object(enumerate_tilings, "build_tiling_space", fake_space),
     ):
-        CoOptimizingAllocator._tiling_candidates(allocator, op, 4)
+        DivisionMenus._tiling_candidates(menus, op, 4)
         CoOptimizingAllocator._division_space(allocator, op)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
@@ -404,18 +408,20 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
-    backstop for a new one: every call to the enumerator in ``allocator.py`` must
-    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``. (``enumerate_tilings.py`` calls itself
-    with the bound it was given, and the allocator is its only other caller.)"""
+    backstop for a new one: every call to the enumerator in ``allocator.py`` and in
+    the division menus it builds must pass ``max_dims=MAX_SEARCH_TILE_DEPTH``.
+    (``enumerate_tilings.py`` calls itself with the bound it was given, and these
+    are its only other callers.)"""
     import ast
     import inspect
 
     from torch_spyre._inductor.scratchpad import allocator
+    from torch_spyre._inductor.scratchpad.sog import division_menus
 
-    tree = ast.parse(inspect.getsource(allocator))
     calls = [
         node
-        for node in ast.walk(tree)
+        for module in (allocator, division_menus)
+        for node in ast.walk(ast.parse(inspect.getsource(module)))
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", getattr(node.func, "attr", None))
         in ("enumerate_tile_options", "build_tiling_space")
