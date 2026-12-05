@@ -71,7 +71,6 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
 )
 from torch_spyre._inductor.scratchpad.sog.steps import (
     CopyOut,
-    Relayout,
     Restickify,
     Step,
 )
@@ -383,16 +382,6 @@ def _commit_divisions(
     editor.divide_deferred_ops()
 
 
-def _relayout_steps(graph: SpyreOptimizationGraph) -> list[Relayout]:
-    """Each relayout step once: the edges it serves share one object."""
-    found: dict[int, Relayout] = {}
-    for edge in graph.data_edges:
-        for step in edge.steps:
-            if isinstance(step, Relayout):
-                found.setdefault(id(step), step)
-    return list(found.values())
-
-
 def _write_views(
     graph: SpyreOptimizationGraph,
     lowering: GraphLowering,
@@ -407,9 +396,7 @@ def _write_views(
     ]
     if not open_entries:
         return
-    source_views = {
-        step.source_name: step.source_view for step in _relayout_steps(graph)
-    }
+    source_views = {step.source_name: step.source_view for step in graph.relayouts}
     _, reasons, views = get_ncores_for_buffers(
         lowering, drained_readers=_drained_accesses(drain_plans)
     )
@@ -513,9 +500,7 @@ def first_free_address(
 
 def _placed_entries(graph: SpyreOptimizationGraph) -> list[OpNode | Step]:
     """Every node and step the plan holds in LX."""
-    return [
-        entry for entry in (*graph.order, *_relayout_steps(graph)) if entry.resident
-    ]
+    return [entry for entry in (*graph.order, *graph.relayouts) if entry.resident]
 
 
 def stage_collective_outputs(
@@ -552,9 +537,7 @@ def stage_collective_outputs(
     # Chosen tilings can insert operations after the solve: read the current graph.
     current_uses = calculate_liveness(lowering)
     outputs = set(lowering.get_output_names())
-    copy_readers = {
-        name for step in _relayout_steps(graph) for name in step.consumer_names
-    }
+    copy_readers = {name for step in graph.relayouts for name in step.consumer_names}
     resident_names = {entry.name for entry in placed if entry.name is not None}
     candidates: dict[str, tuple[Operation, ...]] = {}
     for node in graph.nodes:
@@ -760,9 +743,9 @@ def write_offsets_and_clones(
 
 
 def _relayout_plans(graph: SpyreOptimizationGraph) -> list[LXRelayoutPlan]:
-    """One plan per relayout step: the edges that share a copy share its step."""
+    """One plan per relayout copy the solve chose."""
     plans = []
-    for step in _relayout_steps(graph):
+    for step in graph.relayouts:
         assert step.source_name is not None and step.view is not None
         assert step.source_view is not None
         plans.append(
