@@ -45,6 +45,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
 )
 from torch_spyre._inductor.scratchpad.sog.buffer_reader import read_solve_facts
 from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
+from torch_spyre._inductor.scratchpad.sog.division_pairs import read_division_pairs
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact
 from torch_spyre._inductor.scratchpad.sog.graph import (
     Axis,
@@ -427,10 +428,13 @@ class _Build:
         if self.menus is None:
             return
         entry_of: dict[str, OpNode | Restickify] = {**self.node_of, **self.step_of}
-        for name, menu in self.menus.build(
-            self.lowering, allow_deferred_read_candidates=True
-        ).items():
+        menus = self.menus.build(self.lowering, allow_deferred_read_candidates=True)
+        for name, menu in menus.items():
             entry_of[name].division_menu = menu
+        if self.graph.solve is not None:
+            self.graph.solve.pairs = read_division_pairs(
+                self.lowering, menus, self.graph.solve
+            )
 
     def _set_lifetimes(self) -> None:
         """Record where a lifetime is not first write to last read: a graph input
