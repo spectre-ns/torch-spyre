@@ -707,6 +707,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
+    allocator._build_optimization_graph(graph, [])
     buffers = allocator._prepare_buffers(graph)
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
@@ -839,6 +840,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 allocator, "_build_cd_bound_buffers", with_allocation_choice
             )
+        allocator._build_optimization_graph(graph, [])
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):
                 allocator._prepare_buffers(graph)
