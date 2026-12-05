@@ -68,6 +68,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     stick_axis,
     stick_host_dim,
 )
+from torch_spyre._inductor.scratchpad.sog.relayout_edges import read_relayout_edges
 from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveReadOptions
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
@@ -435,6 +436,17 @@ class _Build:
             self.graph.solve.pairs = read_division_pairs(
                 self.lowering, menus, self.graph.solve
             )
+            if (
+                self.solve is not None
+                and self.solve.decides_lx_relayouts
+                and self.solve.relayout_pricing is not None
+            ):
+                self.graph.solve.relayouts = read_relayout_edges(
+                    self.lowering,
+                    menus,
+                    self.graph.solve,
+                    self.solve.relayout_pricing,
+                )
 
     def _set_lifetimes(self) -> None:
         """Record where a lifetime is not first write to last read: a graph input

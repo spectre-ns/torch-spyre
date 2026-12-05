@@ -37,9 +37,11 @@ pytest.importorskip("ortools")
 import torch
 
 import torch_spyre  # noqa: F401
+from torch._inductor.virtualized import V
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.scratchpad.sog import apply_plan as apply_plan_mod
+from torch_spyre._inductor.scratchpad.sog import relayout_edges as relayout_edges_mod
 from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
 
@@ -898,28 +900,10 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
 
     orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
-    def spy_tables(
-        self,
-        graph,
-        consumer_op,
-        consumer_divs,
-        parent_names,
-        divisions,
-        op_by_name,
-        *args,
-        **kwargs,
-    ):
-        out = orig_tables(
-            self,
-            graph,
-            consumer_op,
-            consumer_divs,
-            parent_names,
-            divisions,
-            op_by_name,
-            *args,
-            **kwargs,
-        )
+    def spy_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs):
+        out = orig_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs)
+        op_by_name = {op.get_name(): op for op in V.graph.operations}
+        consumer_op = op_by_name[consumer]
         for op in [consumer_op, *(op_by_name.get(name) for name in parent_names)]:
             info = loop_member_view(op)
             if isinstance(info, LoopMember):
@@ -1048,7 +1032,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
     )
 
     with monkeypatch.context() as m:
-        m.setattr(alloc_mod, "_coarse_tile_loop_trip_count", lambda op: 1)
+        m.setattr(relayout_edges_mod, "_coarse_tile_loop_trip_count", lambda op: 1)
         _, unscaled_candidates = run_and_collect_candidates()
     assert unscaled_candidates, "forcing trip count to 1 should not remove candidates"
     unscaled_by_key = {_key(c): c.cost_ns for c in unscaled_candidates}
@@ -2105,30 +2089,14 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
     prefix_sources, removed_candidates, source_residency = set(), [], []
     real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
-    def tables(
-        allocator,
-        graph,
-        consumer,
-        consumer_divs,
-        parents,
-        divisions,
-        op_by_name,
-        *args,
-        **kwargs,
-    ):
+    def tables(allocator, consumer_name, consumer_divs, parents, *args, **kwargs):
         result = real_tables(
-            allocator,
-            graph,
-            consumer,
-            consumer_divs,
-            parents,
-            divisions,
-            op_by_name,
-            *args,
-            **kwargs,
+            allocator, consumer_name, consumer_divs, parents, *args, **kwargs
         )
+        op_by_name = {op.get_name(): op for op in V.graph.operations}
+        consumer = op_by_name[consumer_name]
         for parent in parents:
-            if parent not in op_by_name or consumer is None:
+            if parent not in op_by_name:
                 continue
             if prefix_lx_contraction_axis(op_by_name[parent], consumer) is None:
                 continue
