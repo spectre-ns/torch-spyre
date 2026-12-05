@@ -87,6 +87,8 @@ from .pass_utils import (
 )
 from .propagate_hints import get_op_hints
 from .scratchpad.plan_solver import CoreDivision
+from .scratchpad.sog.nodes import ComputeNode
+from .scratchpad.sog.rules import DivisionFrame
 from .scratchpad.sog.tiling import TileAxis, TileSpec
 from .work_division_constraints import (
     ConstraintResult,
@@ -911,6 +913,38 @@ def _resolve_layout(op: ComputedBuffer) -> "FixedTiledLayout":
     return layout
 
 
+def division_tensor_deps(op: ComputedBuffer) -> tuple[list[TensorDep], TensorDep]:
+    """The tensor deps ``op`` is divided by: its inputs as it reads them after the
+    input layout overrides, and its output."""
+    return collect_tensor_deps(
+        op, _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
+    )
+
+
+def division_frame(
+    it_space: dict[Symbol, Expr], input_tds: list[TensorDep], output_td: TensorDep
+) -> DivisionFrame:
+    """The frame the rules judge an op in, for its element-valued ``it_space``."""
+    symbol_meta = _collect_symbol_metadata(it_space)
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        it_space, input_tds + [output_td], symbol_meta
+    )
+    coord_vars = {
+        v
+        for e in output_td.device_coords[:-1]
+        for v in e.free_symbols
+        if isinstance(v, Symbol)
+    }
+    return DivisionFrame(
+        it_space=it_space,
+        it_space_adjusted=it_space_adjusted,
+        output_td=output_td,
+        input_tds=input_tds,
+        stick_vars=stick_vars,
+        reduction_vars=[v for v in it_space_adjusted if v not in coord_vars],
+    )
+
+
 def collect_tensor_deps(
     op: ComputedBuffer, args: list[SchedNodeArg]
 ) -> tuple[list[TensorDep], TensorDep]:
@@ -1139,6 +1173,7 @@ def work_division_context_for_op(
     op: ComputedBuffer,
     max_cores: int | None = None,
     tiling: "TileSpec | None" = None,
+    node: ComputeNode | None = None,
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
@@ -1176,10 +1211,7 @@ def work_division_context_for_op(
             return None
         it_space = frame.iter_space
     rw = op_read_writes(op)
-    input_tds, output_td = collect_tensor_deps(
-        op,
-        _apply_input_layout_overrides(op, get_mem_deps_from_rw(rw)),
-    )
+    input_tds, output_td = division_tensor_deps(op)
     symbol_meta = _collect_symbol_metadata(it_space)
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
         it_space, input_tds + [output_td], symbol_meta
@@ -1193,6 +1225,7 @@ def work_division_context_for_op(
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_ctx = WorkDivConstraintContext(
         op=op,
+        node=node,
         it_space=it_space,
         it_space_adjusted=it_space_adjusted,
         output_td=output_td,
