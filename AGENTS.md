@@ -125,6 +125,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
+| `LX_SOLVE_STICKS=1` | Leave each unpinned op's stick and each edge's step order to the LX solve (off by default) |
 | `LAYOUT_SOLVER` | LX layout solver: `cpsat` (default), `simulated_annealing` |
 | `SPYRE_SA_COOPT_PRIMER` | Packer that primes the SA co-optimizer's search: `firstfit` (default), `bestfit` |
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
