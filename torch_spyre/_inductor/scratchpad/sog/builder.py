@@ -33,6 +33,7 @@ from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
 from torch_spyre._inductor.pass_utils import (
+    direct_read_source_dep,
     overlapping_coordinate_extents,
     op_read_writes,
     trip_count_estimate,
@@ -76,7 +77,6 @@ from torch_spyre._inductor.work_division import (
     division_tensor_deps,
     work_division_context_for_op,
 )
-from torch_spyre._inductor.work_division_constraints import _direct_read_source_dep
 
 
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
@@ -381,7 +381,7 @@ class _Build:
                     if (
                         record is not None
                         and port.source == record.copy_name
-                        and _direct_read_source_dep(op) is not None
+                        and direct_read_source_dep(op) is not None
                     ):
                         facts |= PortFact.DIRECT_READ_SOURCE
                 port.facts = facts & self.hardware.facts
