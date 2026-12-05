@@ -55,7 +55,12 @@ from torch_spyre._inductor.scratchpad.sog.builder import (
     layout_facts,
     stick_host_dim,
 )
-from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
+from torch_spyre._inductor.scratchpad.sog.flags import (
+    PortFact,
+    Restriction,
+    has,
+    without,
+)
 from torch_spyre._inductor.scratchpad.sog.graph import (
     Axis,
     InPort,
@@ -314,9 +319,9 @@ def test_a_topk_names_its_k_axis_and_keeps_the_search_axis_whole(ir, factory):
         ("d1", False),
         ("d2", True),
     ]
-    assert Restriction.TOPK_SPLITS in restrictions(node)
-    assert Restriction.TOPK_SPLITS not in restrictions(
-        factory.make(make_reduction_op(ir))
+    assert has(restrictions(node), Restriction.TOPK_SPLITS)
+    assert not has(
+        restrictions(factory.make(make_reduction_op(ir))), Restriction.TOPK_SPLITS
     )
 
 
@@ -491,10 +496,10 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
         assert type(v1.make(op)) is node_class
     v1_matmul = v1.make(ops_by_class[MatmulNode])
     v2_matmul = v2.make(ops_by_class[MatmulNode])
-    assert Restriction.ENCODED_K_UNSPLIT in restrictions(v1_matmul)
-    assert Restriction.ENCODED_K_UNSPLIT not in restrictions(v2_matmul)
-    assert restrictions(v2_matmul) == restrictions(v1_matmul) & ~(
-        Restriction.ENCODED_K_UNSPLIT
+    assert has(restrictions(v1_matmul), Restriction.ENCODED_K_UNSPLIT)
+    assert not has(restrictions(v2_matmul), Restriction.ENCODED_K_UNSPLIT)
+    assert restrictions(v2_matmul) == without(
+        restrictions(v1_matmul), Restriction.ENCODED_K_UNSPLIT
     )
     assert axis_dims(v2_matmul.x) == axis_dims(v1_matmul.x)
 
@@ -536,7 +541,9 @@ def test_each_compute_class_carries_the_planned_restrictions(
 ):
     assert (
         restrictions(factory.make(OPS[node_class](ir)))
-        == expected | Restriction.ALIGNED_OWNERSHIP
+        == expected
+        | Restriction.ALIGNED_OWNERSHIP
+        | Restriction.OVERLAPPING_WINDOW_UNSPLIT
     )
 
 

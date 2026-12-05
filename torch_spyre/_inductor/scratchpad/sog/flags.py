@@ -45,6 +45,8 @@ class Restriction(Flag):
     # stays on one core
     ALIGNED_OWNERSHIP = auto()  # a split keeps every core's share one contiguous
     # block after tensor alignment
+    OVERLAPPING_WINDOW_UNSPLIT = auto()  # no core sweeps the overlap of an unfold-style
+    # read
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 
@@ -98,6 +100,13 @@ def common(a: _F | None, b: _F | None) -> _F | None:
     if a is None or b is None:
         return None
     return (a & b) or None
+
+
+def without(a: _F | None, b: _F | None) -> _F | None:
+    """The members of ``a`` that ``b`` does not hold; None when none are left."""
+    if a is None or b is None:
+        return a
+    return (a & ~b) or None
 
 
 def has(flags: _F | None, member: _F) -> bool:
