@@ -95,9 +95,8 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -260,18 +259,60 @@ class _Slots:
         return max(_Slots.end_slot(sb.end_time) for sb in tensors.values()) + 2
 
 
-def _gate_divisions(model, compatible, src_div, dst_div, enforce_lit) -> None:
-    """Enforce, when ``enforce_lit`` is true, that ``(src_div, dst_div)`` is
-    one of the ``compatible`` (i, j) pairs. With no compatible pairs the
-    relation is unsatisfiable, so ``enforce_lit`` is forced false."""
+def _require(model, when: Sequence[Any], options: Sequence[Any]) -> None:
+    """The rule "if every literal of ``when`` holds, one of ``options`` holds".
+
+    With no options the rule says ``when`` can never hold together, so "if A
+    then not B" is ``_require(model, [A, B], [])`` and "if A then C, D or E" is
+    ``_require(model, [A], [C, D, E])``. Literals are CP-SAT Booleans; an end
+    that is fixed contributes no literal (see ``division_terms``)."""
+    if options:
+        model.add_bool_or(options).only_enforce_if(list(when))
+    elif when:
+        model.add_bool_or([lit.Not() for lit in when])
+    else:
+        raise ValueError("an unconditional rule with no option is infeasible")
+
+
+def _gate_side(model, enforce_lit, this, other, allowed: Mapping[int, list[int]]):
+    """For each division ``k`` of ``this``: if ``enforce_lit`` holds and
+    ``this`` chose ``k``, ``other`` chose one of ``allowed[k]``."""
+    for k in range(len(this.buffer.core_divisions)):
+        options: list[Any] = []
+        for o in allowed.get(k, ()):
+            terms = other.division_terms(o)
+            if terms is None:
+                continue
+            if not terms:
+                # ``other`` has one division and it is allowed: nothing to say.
+                break
+            options.extend(terms)
+        else:
+            _require(model, [enforce_lit, *this.division_terms(k)], options)
+
+
+def _gate_divisions(model, compatible, src, dst, enforce_lit) -> None:
+    """Enforce, when ``enforce_lit`` is true, that the divisions ``src`` and
+    ``dst`` chose are one of the ``compatible`` (i, j) pairs. With no
+    compatible pairs the relation is unsatisfiable, so ``enforce_lit`` is
+    forced false.
+
+    The relation is posted as clauses over the division literals, one per
+    division of each end: "if enforced and ``src`` chose i, ``dst`` chose one
+    of the j paired with i", and the same from ``dst``'s side. One side alone
+    is exact under the exactly-one choice; the other lets propagation run
+    from either end. A table constraint over the two indices says the same,
+    but presolve expands it into its own indicators."""
     if not compatible:
-        model.Add(enforce_lit == 0)
+        model.add(enforce_lit == 0)
         return
-    # Let CP-SAT encode the relation as a table, instead of introducing a
-    # Boolean and two implications for every compatible pair on every edge.
-    model.add_allowed_assignments([src_div, dst_div], compatible).only_enforce_if(
-        enforce_lit
-    )
+    by_src: dict[int, list[int]] = {}
+    by_dst: dict[int, list[int]] = {}
+    for i, j in compatible:
+        by_src.setdefault(i, []).append(j)
+        by_dst.setdefault(j, []).append(i)
+    _gate_side(model, enforce_lit, src, dst, by_src)
+    _gate_side(model, enforce_lit, dst, src, by_dst)
 
 
 def _implied_relayouts(
@@ -496,8 +537,17 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             }
             true, false = m.new_constant(1), m.new_constant(0)
             self.division_is = lambda i: true if i == 0 else false
+            self.division_lits = None
             return
-        self.division = m.new_int_var(0, len(b.core_divisions) - 1, f"div_{b.name}")
+        n = len(b.core_divisions)
+        self.division = m.new_int_var(0, n - 1, f"div_{b.name}")
+        # One literal per division, made up front: rules over divisions are
+        # clauses over these (``_require``), and a price per division pair is a
+        # bound enforced on two of them. ``division`` stays, channelled to the
+        # literals, for the element lookups below.
+        self.division_lits = [m.new_bool_var(f"div_{b.name}_is_{k}") for k in range(n)]
+        m.add_map_domain(self.division, self.division_lits)
+        m.add_exactly_one(self.division_lits)
         self.eff_size = m.new_int_var(0, max(per_core), f"eff_size_{b.name}")
         self.core_cost = m.new_int_var(0, max(core_cost), f"core_cost_{b.name}")
         self.cores = m.new_int_var(min(cores_used), max(cores_used), f"occ_{b.name}")
@@ -535,14 +585,16 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         m.add_element(self.division, cores_used, self.cores)
         m.add_element(self.division, core_cost, self.core_cost)
 
-        self.division_is = cache(self._division_is)
+        self.division_is = self.division_lits.__getitem__
 
-    def _division_is(self, i: int) -> Any:
-        """The literal ``division == i`` (both directions enforced)."""
-        lit = self.model.new_bool_var(f"div_{self.name}_is_{i}")
-        self.model.add(self.division == i).only_enforce_if(lit)
-        self.model.add(self.division != i).only_enforce_if(lit.Not())
-        return lit
+    def division_terms(self, k: int) -> Optional[list[Any]]:
+        """The literals that together say this buffer chose division ``k``:
+        none when ``k`` is its only division, ``None`` when ``k`` is not one of
+        its divisions. A rule enforced on these needs no case for a fixed
+        end."""
+        if not 0 <= k < len(self.buffer.core_divisions):
+            return None
+        return [] if self.division_lits is None else [self.division_lits[k]]
 
     @property
     def parents(self) -> list[str]:
@@ -583,14 +635,10 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             # demand on the tile (``via_full``; None when it cannot be tiled).
             exempt = self.via_full.get(child)
             if implied is None and exempt is None:
-                _gate_divisions(
-                    model, compatible, self.division, child_w.division, self.in_buffer
-                )
+                _gate_divisions(model, compatible, self, child_w, self.in_buffer)
                 continue
             match_lit = model.new_bool_var(f"match_{self.name}__{child}")
-            _gate_divisions(
-                model, compatible, self.division, child_w.division, match_lit
-            )
+            _gate_divisions(model, compatible, self, child_w, match_lit)
             ways = [match_lit]
             if implied is not None:
                 ways.append(implied.lit)
@@ -611,8 +659,8 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         _gate_divisions(
             model,
             self.match_pairs(parent.name),
-            parent.division,
-            self.division,
+            parent,
+            self,
             edge,
         )
 
@@ -1008,9 +1056,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 model.add(groups.group[name] == groups.group[child]).only_enforce_if(
                     d.negated()
                 )
-                _gate_divisions(
-                    model, pairs, sb.division, divided[child].division, d.negated()
-                )
+                _gate_divisions(model, pairs, sb, divided[child], d.negated())
                 diffs.append(d)
                 # An untiled producer's group id also differs from its
                 # consumer's, but there is no full buffer then: the consumer
@@ -1614,8 +1660,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 _gate_divisions(
                     model,
                     sorted({(c.source_division, c.consumer_division) for c in kept}),
-                    source_w.division,
-                    child_w.division,
+                    source_w,
+                    child_w,
                     lit,
                 )
                 heights = [
@@ -1624,8 +1670,17 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 if len(heights) == 1:
                     height: Any = heights[0]
                 else:
+                    # A sum over the one-hot division literals, not an element
+                    # lookup on the index.
                     height = model.new_int_var(0, max(heights), f"height_{name}")
-                    model.add_element(child_w.division, heights, height)
+                    model.add(
+                        height
+                        == sum(
+                            h * lit_j
+                            for h, lit_j in zip(heights, child_w.division_lits)
+                            if h
+                        )
+                    )
                 offset = model.new_int_var(0, max(0, M - 1), f"off_{name}")
                 model.add(offset + height <= M).only_enforce_if(lit)
                 child_w.implied_reads[parent] = _ImpliedRelayout(

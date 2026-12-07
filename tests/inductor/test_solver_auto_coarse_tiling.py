@@ -901,6 +901,28 @@ def _hold_division_along_tiled_dim(cores: int):
     return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
 
 
+def _hold_divisions_under(tiling: TileSpec):
+    """Narrow each op's division menu to the divisions enumerated under
+    ``tiling``.
+
+    For a test that forces ``tiling`` after the solve (by patching
+    ``chosen_tilings``): the solve does not know about the forced tiling, so
+    an untiled division it chooses may split the dim the tiling cuts. Equal
+    plans differ only by that, so which one CP-SAT returns is a tie-break.
+    Holding the menu makes the division one the tiling admits.
+    """
+    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+
+    def held(alloc, op, max_cores, graph=None, tiling_menu=None):
+        divisions, whole_space = enumerate_divisions(
+            alloc, op, max_cores, graph, tiling_menu
+        )
+        kept = [division for division in divisions if division.tiling == tiling]
+        return (kept, False) if kept else (divisions, whole_space)
+
+    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
+
+
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
 class TileOwnershipGroupingTests(unittest.TestCase):
     """A consumer shares its producer's loop nest only where it reads it tile by
@@ -1552,6 +1574,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
             ),
             patch.object(ts_passes, "CustomPreSchedulingPasses", CollectTilingPasses),
             patch(_CHOSEN_TILINGS, chosen),
+            _hold_divisions_under(_D0_BY_4),
         ):
             out = torch.compile(lambda t: 2 * t, dynamic=False)(x)
 

@@ -2201,6 +2201,26 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         self.assertIsNotNone(result["mm_out"].chosen_division)
 
 
+class _DivisionEnd:
+    """The part of a CP-SAT division wrapper ``_gate_divisions`` reads: the
+    division count, the index, and one literal per division (none for a fixed
+    end)."""
+
+    def __init__(self, model, name, n):
+        self.buffer = types.SimpleNamespace(core_divisions=[None] * n)
+        self.division = model.new_int_var(0, n - 1, name)
+        self.lits = None
+        if n > 1:
+            self.lits = [model.new_bool_var(f"{name}_is_{k}") for k in range(n)]
+            model.add_map_domain(self.division, self.lits)
+            model.add_exactly_one(self.lits)
+
+    def division_terms(self, k):
+        if not 0 <= k < len(self.buffer.core_divisions):
+            return None
+        return [] if self.lits is None else [self.lits[k]]
+
+
 @unittest.skipUnless(_HAS_ORTOOLS, "division gate tests need ortools")
 class TestCpSatDivisionGate(TestCase):
     def test_gate_preserves_exact_allowed_assignments(self):
@@ -2228,12 +2248,15 @@ class TestCpSatDivisionGate(TestCase):
                 compatible=compatible, shared=shared, fixed=fixed, negated=negated
             ):
                 model = cp_model.CpModel()
-                source = model.new_int_var(0, 0 if fixed else 1, "source")
-                dest = source if shared else model.new_int_var(0, 2, "dest")
+                source_end = _DivisionEnd(model, "source", 1 if fixed else 2)
+                dest_end = source_end if shared else _DivisionEnd(model, "dest", 3)
+                source, dest = source_end.division, dest_end.division
                 enabled = model.new_bool_var("enabled")
                 gate = enabled.Not() if negated else enabled
-                _gate_divisions(model, compatible, source, dest, gate)
-                self.assertEqual(len(model.proto.variables), 2 if shared else 3)
+                before = len(model.proto.variables)
+                _gate_divisions(model, compatible, source_end, dest_end, gate)
+                # The gate is clauses over the ends' literals: no new variable.
+                self.assertEqual(len(model.proto.variables), before)
                 solver = cp_model.CpSolver()
                 solver.parameters.num_search_workers = 1
                 solver.parameters.enumerate_all_solutions = True

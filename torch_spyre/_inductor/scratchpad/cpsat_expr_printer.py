@@ -803,12 +803,11 @@ class _SympyExprToCpSat(Printer):
     def _print_EdgeRelayoutCharge(self, expr):
         """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
         price_0, ...)`` (a read edge's relayout price) -> a charge variable
-        bounded below by the price of each priced pair (the flattened index
-        ``division_src * n_dst + division_dst``) while the edge's literal and
-        both ends' ``division_is`` literals hold. The objective minimizes the
-        charge, so it equals the chosen pair's price while the edge fires and 0
-        otherwise; this holds only because the charge enters the objective as a
-        positive term. A dense ``element`` over the padded table would make
+        equal to the price of the chosen pair (the flattened index
+        ``division_src * n_dst + division_dst``) while the edge's literal holds,
+        and 0 otherwise: each priced pair's equality is enforced on the edge's
+        literal and both ends' ``division_terms``. The charge does not rely on
+        the objective's sign to settle. A dense ``element`` over the padded table would make
         presolve expand one indicator per entry. An edge the solve did not model
         (no literal bound to ``is_relayout``, or an end with no division
         variable) can never relayout and prices 0."""
@@ -849,15 +848,16 @@ class _SympyExprToCpSat(Printer):
             # end's only choice, None when it can never be chosen.
             if wrapper is None:
                 return [] if k == fixed else None
-            if len(wrapper.buffer.core_divisions) == 1:
-                return [] if k == 0 else None
-            return [wrapper.division_is(k)]
+            return wrapper.division_terms(k)
 
-        # A lower bound per priced pair instead of an element over the dense
-        # (rows x n) table: the objective minimizes the charge, so it settles at
-        # the price of the chosen pair while the edge fires, and at 0 otherwise.
-        # Valid only because the charge enters the objective as a positive term.
+        # The charge is a function of the plan: the chosen pair's price while
+        # the edge fires, 0 otherwise. One equality per priced pair, enforced on
+        # the edge's literal and both ends' division literals, instead of an
+        # element over the dense (rows x n) table, which presolve expands into
+        # one indicator per entry. A pair with no price cannot fire (the edge's
+        # gate admits only priced pairs), so it needs no equality.
         charge = self._model.new_int_var(0, top, f"relayout_charge_{name}")
+        self._model.add(charge == 0).only_enforce_if(lit.Not())
         for flat, price in enumerate(table):
             if price <= 0:
                 continue
@@ -865,7 +865,7 @@ class _SympyExprToCpSat(Printer):
             b = is_division(dst, j, flat % n)
             if a is None or b is None:
                 continue
-            self._model.add(charge >= price).only_enforce_if([lit, *a, *b])
+            self._model.add(charge == price).only_enforce_if([lit, *a, *b])
         return charge
 
     def _print_AppliedUndef(self, expr):
