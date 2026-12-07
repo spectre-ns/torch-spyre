@@ -14,7 +14,7 @@
 
 """What the LX solve reads of each buffer, read once from the lowering."""
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, Optional, cast
@@ -31,9 +31,7 @@ from torch._inductor.ir import (
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.pass_utils import (
-    _per_core_view_on_buf,
     indirect_info_from_op,
     op_read_writes,
     op_short_name,
@@ -45,7 +43,6 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.lx_relayout import (
-    LXRelayoutPlan,
     local_lx_subrange_source,
     prefix_lx_gather_source,
 )
@@ -122,15 +119,7 @@ def read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> boo
     return bool(mutators) and any(u > mutators[0] and u not in mutators for u in uses)
 
 
-def planned_lx_buffer_names(plans: Sequence[LXRelayoutPlan]) -> frozenset[str]:
-    return frozenset(
-        name for plan in plans for name in (plan.source_name, plan.destination_name)
-    )
-
-
-def op_output_good_for_lx_reuse(
-    op: Any, planned_lx_buffers: frozenset[str] = frozenset()
-) -> bool:
+def op_output_good_for_lx_reuse(op: Any) -> bool:
     if not isinstance(op, ComputedBuffer):
         return False
     if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
@@ -139,13 +128,10 @@ def op_output_good_for_lx_reuse(
     # with no device_layout and can never be LX-pinned.
     if not isinstance(op.layout, FixedTiledLayout):
         return False
-    # A planned source intentionally bypasses the profitability denylist:
-    # the relayout planner has already applied its stricter structural gates.
     return (
         _is_loop_carry_storage(op)
         or config.allow_all_ops_in_lx_planning
         or op_short_name(op) not in OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE
-        or op.get_name() in planned_lx_buffers
     )
 
 
@@ -219,112 +205,6 @@ def untiled_residency_bar(
     return None
 
 
-def restickify_barrier(
-    graph: GraphLowering,
-    name: str,
-    uses: Sequence[int],
-    *,
-    lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
-) -> Optional[str]:
-    """The ``residency_reason`` for a buffer a restickify *reads*, else ``None``.
-
-    Restickify moves the stick dimension: its per-core read frame and write
-    frame are transposes, so a per-core (LX) slice of the OUTPUT can need
-    bytes from another core's slice of the INPUT. The hazard is one-sided --
-    it only bites when the input is core-sliced in LX -- so only a buffer a
-    restickify reads is barred. The restickify's own output (the use whose op
-    *is* this buffer's producer) is a normal core-local write and takes the
-    ordinary residency path. ``is_restickify_op`` shares the coordinate
-    predicate used by codegen, so residency never depends on an operation's
-    display name.
-
-    Only the placement path (``division_is_fixed=True``) calls this: it
-    has one committed division per op and no other mechanism to catch a
-    cross-core restickify read. The joint path skips it -- the solver's
-    own per-candidate residency gate (``read_division_pairs`` /
-    ``constrain_residency``) subsumes it there, correctly, over every
-    division the solver could actually choose (see the call sites for
-    why testing it here, against whatever division the op happens to
-    carry pre-solve, is not just redundant but wrong; issue #4655).
-    """
-    readers = [
-        graph.operations[u]
-        for u in uses
-        if graph.operations[u].name != name
-        and is_restickify_op(graph.operations[u], graph)
-    ]
-    if not readers:
-        return None
-    if not config.lx_planner_relayout:
-        return "read by restickify (cross-frame barrier)"
-    if all(
-        restickify_read_is_core_local(
-            graph,
-            name,
-            reader,
-            lx_relayout_plans=lx_relayout_plans,
-        )
-        for reader in readers
-    ):
-        return None
-    return "read by restickify (local-read proof failed)"
-
-
-def restickify_read_is_core_local(
-    graph: GraphLowering,
-    name: str,
-    reader: Operation,
-    *,
-    lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
-) -> bool:
-    """Whether ``reader`` consumes exactly ``name``'s same-core slice.
-
-    The proof compares complete physical owner maps. A relayout destination
-    is synthetic until allocation commits, so in that case the plan's
-    certified destination view is the ownership the private copy provides.
-    """
-
-    reads = [
-        dep
-        for dep in op_read_writes(reader).reads
-        if isinstance(dep, MemoryDep) and dep.name == name
-    ]
-    if len(reads) != 1 or reads[0].is_indirect():
-        return False
-    read_view, partial, representable = _per_core_view_on_buf(reader, reads[0], name)
-    if partial or not representable:
-        return False
-
-    planned_views = [
-        plan.destination_view
-        for plan in lx_relayout_plans
-        if plan.source_name == name and reader.get_name() in plan.consumer_names
-    ]
-    if planned_views:
-        return all(
-            read_view.same_partition(planned_view) for planned_view in planned_views
-        )
-
-    producer = next((op for op in graph.operations if op.get_name() == name), None)
-    if not isinstance(producer, ComputedBuffer):
-        return False
-    writes = [
-        dep
-        for dep in op_read_writes(producer).writes
-        if isinstance(dep, MemoryDep) and dep.name == name
-    ]
-    if len(writes) != 1 or writes[0].is_indirect():
-        return False
-    write_view, write_partial, write_representable = _per_core_view_on_buf(
-        producer, writes[0], name
-    )
-    return (
-        not write_partial
-        and write_representable
-        and write_view.same_partition(read_view)
-    )
-
-
 def input_footprint(graph: GraphLowering, name: str, ncores: dict[str, int]) -> int:
     """Per-core LX footprint of a cloned graph input, or 0 when it has no
     computable one (in which case ``input_residency_reason`` has already
@@ -389,17 +269,13 @@ class _BufferResidencyChecks:
     ncores_reasons: dict[str, str]
     division_is_fixed: bool
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]]
-    planned_lx_buffers: frozenset[str]
-    lx_relayout_plans: Sequence[LXRelayoutPlan]
     drain_plans: Collection[str]
     tileable: bool
     decides_lx_relayouts: bool
     _loop_carry: bool = False
 
     def op_allowed(self) -> Optional[str]:
-        if self.op is None or not op_output_good_for_lx_reuse(
-            self.op, self.planned_lx_buffers
-        ):
+        if self.op is None or not op_output_good_for_lx_reuse(self.op):
             return "op not allowed"
         return None
 
@@ -427,16 +303,6 @@ class _BufferResidencyChecks:
             self.name, self.buf_user_deps
         ):
             return "tiled (advancing)"
-        return None
-
-    def restickify(self) -> Optional[str]:
-        if self.division_is_fixed:
-            return restickify_barrier(
-                self.graph,
-                self.name,
-                self.uses,
-                lx_relayout_plans=self.lx_relayout_plans,
-            )
         return None
 
     def extern(self) -> Optional[str]:
@@ -482,19 +348,9 @@ class _BufferResidencyChecks:
             config.lx_planner_relayout
             and not config.ktir_emitter
             and prefix_lx_gather_source(self.graph, self.name, self.uses)
-            and (
-                (
-                    not self.division_is_fixed
-                    and self.decides_lx_relayouts
-                    and config.lx_solver_relayout
-                )
-                or (
-                    self.division_is_fixed
-                    and any(
-                        plan.source_name == self.name for plan in self.lx_relayout_plans
-                    )
-                )
-            )
+            and not self.division_is_fixed
+            and self.decides_lx_relayouts
+            and config.lx_solver_relayout
         )
 
     def partial_read(self) -> Optional[str]:
@@ -542,8 +398,6 @@ def residency_reason(
     ncores_reasons: dict[str, str],
     division_is_fixed: bool,
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]],
-    planned_lx_buffers: frozenset[str] = frozenset(),
-    lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
     drain_plans: Collection[str] = (),
     tileable: bool = False,
     decides_lx_relayouts: bool = False,
@@ -586,8 +440,6 @@ def residency_reason(
             ncores_reasons,
             division_is_fixed,
             buf_user_deps,
-            planned_lx_buffers,
-            lx_relayout_plans,
             drain_plans,
             tileable,
             decides_lx_relayouts,
@@ -646,13 +498,6 @@ def input_residency_reason(
         return "partial/offset read"
     if read_after_mutation(graph, name, uses):
         return "read after in-place mutation"
-    if division_is_fixed:
-        # See the matching comment in restickify_barrier: on the
-        # joint path this is redundant with (and less accurate than) the
-        # solver's own per-candidate residency gate.
-        restickify = restickify_barrier(graph, name, uses)
-        if restickify is not None:
-            return restickify
     if division_is_fixed and (ncores or {}).get(name, -1) < 0:
         reason = (ncores_reasons or {}).get(name, "core div mismatch")
         return f"core div mismatch: {reason}"
@@ -776,30 +621,10 @@ class _Reader:
         self.ncores: dict[str, int] = {}
         self.ncores_reasons: dict[str, str] = {}
         self.lx_views: dict = {}
-        self.planned: frozenset[str] = frozenset()
         if division_is_fixed:
             self.ncores, self.ncores_reasons, self.lx_views = get_ncores_for_buffers(
                 lowering
             )
-            self._apply_relayout_plans()
-            self.planned = planned_lx_buffer_names(options.lx_relayout_plans)
-
-    def _apply_relayout_plans(self) -> None:
-        for plan in self.options.lx_relayout_plans:
-            name = plan.source_name
-            if name not in self.mem_usage:
-                continue
-            self.ncores[name] = plan.source_view.num_cores or plan.num_cores
-            self.ncores_reasons.pop(name, None)
-            self.lx_views[name] = plan.source_view
-            # Only sources exist in the graph here. Each private destination
-            # receives its own view and bound in the conversion. Shared sources
-            # keep the largest packed footprint; ordinary buffers keep
-            # mem_usage_by_buf's equal-share size unchanged.
-            self.mem_usage[name]["size_per_core"] = max(
-                self.mem_usage[name]["size_per_core"], plan.source_footprint_bytes
-            )
-            self.mem_usage[name]["core_div_mismatch"] = False
 
     def _reason(self, name: str, *, tileable: bool) -> Optional[str]:
         return residency_reason(
@@ -814,10 +639,6 @@ class _Reader:
             ncores_reasons=self.ncores_reasons,
             division_is_fixed=self.division_is_fixed,
             buf_user_deps=self.buf_user_deps,
-            planned_lx_buffers=self.planned,
-            lx_relayout_plans=(
-                self.options.lx_relayout_plans if self.division_is_fixed else ()
-            ),
             drain_plans=self.drain_plans if not self.division_is_fixed else (),
             tileable=tileable,
             decides_lx_relayouts=self.options.decides_lx_relayouts,

@@ -19,7 +19,6 @@ Nothing here holds an IR object: names, integers, symbols, views and tilings onl
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -30,7 +29,6 @@ from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.cost_model import CostParams
-    from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 
 
 @dataclass(frozen=True)
@@ -44,11 +42,10 @@ class RelayoutPricing:
 
 @dataclass(frozen=True)
 class SolveReadOptions:
-    """What the allocator knows before the read: the relayout plans it collected,
-    whether its solve decides relayouts itself, and how it prices them (``None``
-    where it reads no relayout candidates)."""
+    """What the allocator knows before the read: whether its solve decides relayouts
+    itself, and how it prices them (``None`` where it reads no relayout
+    candidates)."""
 
-    lx_relayout_plans: Sequence[LXRelayoutPlan] = ()
     decides_lx_relayouts: bool = False
     relayout_pricing: RelayoutPricing | None = None
 
