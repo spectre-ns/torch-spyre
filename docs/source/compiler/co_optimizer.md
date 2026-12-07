@@ -356,7 +356,7 @@ solvers differ in what "substitute and evaluate" compiles down to:
   as the objective to minimize via `cost_expr_to_cpsat(...)`
   (`scratchpad/cpsat_expr_printer.py`). CP-SAT never evaluates `cost_expr` in Python; it
   searches the symbolic constraint space directly.
-- **Simulated annealing (compiled, then evaluated numerically per move)**: `_build_score_fn`
+- **Simulated annealing (compiled, then evaluated numerically per move)**: `_compile_score`
   (`scratchpad/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
   a plain Python function of `(chosen, resident)`, and calls that function fresh for every
   candidate state the annealer visits — each move gets a real number back, not a symbolic

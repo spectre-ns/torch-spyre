@@ -35,7 +35,7 @@ constraint model:
   legally share an offset; the single-tick-overlap invariant
   (``_check_in_place_relationships``) makes this exact. The parent keeps its
   full lifetime, so the footprint above a smaller child stays protected on the
-  handoff tick (``_add_no_overlap_2d``). With ``placement="pack"`` the model
+  handoff tick (``_add_placement``). With ``placement="pack"`` the model
   holds a cumulative under a roof instead, and first-fit gives the offsets.
 * **Objective** (lexicographic, in ``OrToolsFamily._solve_once``; each level
   locks the prior level's optimum as a constraint before optimizing the next).
@@ -74,7 +74,7 @@ solver's own answer; when it would not fit, the solver's offsets are kept.
 view, however many consumers read it), live from the group's first consumer to
 its last; the copy's residency IS the decision to shuffle, its rectangle sits in
 the same 2D no-overlap as every other buffer, and its price is an ordinary term
-of the shared objective (``RelayoutCopyBuffer.cost_term``: the fitted shuffle
+of the shared objective (``sog.cost.relayout_charge``: the fitted shuffle
 cost of the source's chosen division, charged while the copy is resident). What
 this module adds is only the coupling the data cannot carry
 (``_constrain_relayout_copies`` and the relaxed gate in
@@ -379,7 +379,7 @@ class _CoreDivisionBufferWithCpVars:
         # pins the division pair and requires the copy resident.
         self.relayout_reads: dict[str, list[tuple[Any, Any]]] = {}
         # The (start, end) in slots the placement model gave this buffer's box,
-        # set by ``_add_no_overlap_2d``.
+        # set by ``_add_placement``.
         self.slot_span: Optional[tuple[_Bound, _Bound]] = None
         # Tiling variables. ``_add_tiling`` sets all but ``end`` on a buffer
         # with core divisions, and only when the menus offer a tiling; they
@@ -1355,7 +1355,7 @@ class OrToolsFamily:
         shares with the parent (``_check_in_place_relationships`` guarantees the
         overlap is exactly that one tick): the two then become time-adjacent
         rectangles that may legally sit at the same offset under the global 2D
-        no-overlap (see ``_add_no_overlap_2d``). Chains are induced transitively
+        no-overlap (see ``_add_placement``). Chains are induced transitively
         by the shared-offset equalities -- no merge groups, no path enumeration.
         The per-buffer ``merge_vars`` bools are read back in ``_extract`` to
         reconstruct placement units.
@@ -1369,7 +1369,7 @@ class OrToolsFamily:
 
         # A storage slot is handed off linearly, so a buffer reuses at most one
         # parent and is reused by at most one child. ``incoming`` also drives the
-        # lifetime shortening in ``_add_no_overlap_2d``.
+        # lifetime shortening in ``_add_placement``.
         incoming: dict[str, list] = {}
         outgoing: dict[str, list] = {}
         for dst, c in bufs.items():

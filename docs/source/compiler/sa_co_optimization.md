@@ -249,8 +249,8 @@ around.
 **`cost_expr`** is `_solve`'s symbolic prediction for the whole graph —
 `sympy.sympify(predict_by_bundle(graph.operations, op_features, params=_COST_PARAMS))`, built from
 every buffer's own `sym_is_lx`/`sym_core_divs` (the same symbols the CP-SAT engine's cost
-expression is built from). `plan_layout_and_core_divisions(cost_expr)` compiles it once, per
-solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_build_score_fn`): every free
+expression is built from). `SAFamily.encode` compiles it once, per
+solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_compile_score`): every free
 symbol in the expression maps back to a getter built off THESE buffers — an argument's residency
 from whether its owning buffer's name is in `resident`, a split symbol's value from the config
 `chosen[idx]` itself. The compiled formula is evaluated fresh every step; unlike the
@@ -260,7 +260,7 @@ tracking, and so nothing to invalidate on a rejected move.
 **Memory-only** is the fallback, taken when `cost_expr` is `None` (the normal case for anything
 driving serialized captures, including the tests) or when it can't be compiled here — an
 unrecognized free symbol (e.g. a dynamic-shape symbol the allocator's build left in), or a
-construction error `_build_score_fn` catches. It counts the HBM traffic a spill adds over
+construction error `_compile_score` catches. It counts the HBM traffic a spill adds over
 residency, converted once to fixed-point microseconds. Being *differential*, a resident buffer
 contributes exactly zero and only spilled buffers are summed. Its weakness is why the cost model
 replaced it: a core division only matters through what it lets fit, so on a graph where

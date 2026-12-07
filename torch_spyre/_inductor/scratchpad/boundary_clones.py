@@ -417,8 +417,8 @@ def _hoisted_input_clone_entry(
     the first consumer (the clone's LX bytes would be live across it, which
     the residency gate only checked from the first use on), or when the
     input's last reader is its outermost loop's last member: no lifetime end
-    override widens the clone then, so the reverse-parent in-place edge
-    (``_handoff_parent_end``) may hand its slot to that reader, and the next
+    override widens the clone then, so the clone's in-place edge to that reader
+    (``handoff_parent_end``) may hand its slot to it, and the next
     trip would read the overwritten bytes that a per-trip clone re-copies.
     A multi-output fallback anywhere in the outer loop's span also prevents
     hoisting: it can run before the loop and overwrite the clone's LX bytes,
