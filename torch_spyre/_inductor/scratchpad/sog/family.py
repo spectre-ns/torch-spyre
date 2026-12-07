@@ -156,20 +156,9 @@ class Family(Protocol):
     hardware: Hardware
 
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        """Places the copy of an LX relayout and writes the relayouts it fires onto
-        the consumers it serves; the builder enumerates candidates only for it."""
-        ...
-
-    @classmethod
     def generates_divisions(cls) -> bool:
         """Generates each op's candidate divisions from its split space rather than
         choosing among the menu."""
-        ...
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        """Chooses each op's coarse tiling together with its division."""
         ...
 
     @classmethod

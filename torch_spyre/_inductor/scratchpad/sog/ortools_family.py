@@ -688,16 +688,8 @@ class OrToolsFamily:
 
     # What LX planning asks of a family before any solve.
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return True
-
-    @classmethod
     def generates_divisions(cls) -> bool:
         return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return True
 
     @classmethod
     def tilings_from_menu(cls) -> bool:

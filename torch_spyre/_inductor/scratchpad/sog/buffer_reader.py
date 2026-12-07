@@ -255,7 +255,6 @@ class _BufferResidencyChecks:
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]]
     drain_plans: Collection[str]
     tileable: bool
-    decides_lx_relayouts: bool
     _loop_carry: bool = False
 
     def op_allowed(self) -> Optional[str]:
@@ -330,7 +329,6 @@ class _BufferResidencyChecks:
             config.lx_planner_relayout
             and not config.ktir_emitter
             and prefix_lx_gather_source(self.graph, self.name, self.uses)
-            and self.decides_lx_relayouts
             and config.lx_solver_relayout
         )
 
@@ -372,7 +370,6 @@ def residency_reason(
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]],
     drain_plans: Collection[str] = (),
     tileable: bool = False,
-    decides_lx_relayouts: bool = False,
 ) -> Optional[str]:
     """The first check ``name`` fails, or ``None`` if it clears them all.
 
@@ -393,7 +390,6 @@ def residency_reason(
             :func:`_get_buffer_user_deps`, for the read-side advancing check.
         tileable: the solve may tile ``name``'s op, which skips the
             :func:`untiled_residency_bar` checks; the solver applies them.
-        decides_lx_relayouts: the solve itself decides relayouts.
     """
     return buffer_residency_reason(
         _BufferResidencyChecks(
@@ -407,7 +403,6 @@ def residency_reason(
             buf_user_deps,
             drain_plans,
             tileable,
-            decides_lx_relayouts,
         )
     )
 
@@ -584,7 +579,6 @@ class _Reader:
             buf_user_deps=self.buf_user_deps,
             drain_plans=self.drain_plans,
             tileable=tileable,
-            decides_lx_relayouts=self.options.decides_lx_relayouts,
         )
 
     def input_reason(self, name: str) -> Optional[str]:

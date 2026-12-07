@@ -42,11 +42,9 @@ class RelayoutPricing:
 
 @dataclass(frozen=True)
 class SolveReadOptions:
-    """What the allocator knows before the read: whether its solve decides relayouts
-    itself, and how it prices them (``None`` where it reads no relayout
-    candidates)."""
+    """What the allocator knows before the read: how its solve prices relayouts
+    (``None`` where it reads no relayout candidates)."""
 
-    decides_lx_relayouts: bool = False
     relayout_pricing: RelayoutPricing | None = None
 
 

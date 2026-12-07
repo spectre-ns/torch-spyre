@@ -110,7 +110,7 @@ tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as 
 HBM traffic residency then frees.
 
 The tiling half is attached only where `family_chooses_tilings` holds: a
-solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
+solver that `generates_divisions()` (this engine), and
 `config.auto_coarse_tiling` (off by default; see its comment).
 
 Three move types:

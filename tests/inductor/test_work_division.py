@@ -311,7 +311,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             buf_user_deps={},
             drain_plans=(),
             tileable=False,
-            decides_lx_relayouts=True,
         )
         with (
             allocator_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
@@ -363,7 +362,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 buf_user_deps={},
                 drain_plans=(),
                 tileable=False,
-                decides_lx_relayouts=True,
             )
             with (
                 self.subTest(lx_solver_relayout=enabled),
