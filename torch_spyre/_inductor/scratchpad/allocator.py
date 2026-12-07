@@ -408,7 +408,6 @@ def _build_optimization_graph(
             lowering,
             division_is_fixed=False,
             solve=SolveReadOptions(
-                [],
                 family.decides_lx_relayouts(),
                 RelayoutPricing(hardware.lx_bytes, _COST_PARAMS),
             ),

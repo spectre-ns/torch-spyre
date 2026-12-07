@@ -312,8 +312,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ncores_reasons={},
             division_is_fixed=False,
             buf_user_deps={},
-            planned_lx_buffers=frozenset(),
-            lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
             decides_lx_relayouts=True,
@@ -369,8 +367,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 ncores_reasons={},
                 division_is_fixed=False,
                 buf_user_deps={},
-                planned_lx_buffers=frozenset(),
-                lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
                 decides_lx_relayouts=True,
@@ -459,7 +455,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 for name, value in (
                     ("op_output_good_for_lx_reuse", True),
                     ("is_index_or_indirectly_accessed", False),
-                    ("restickify_barrier", None),
                 ):
                     stack.enter_context(
                         patch.object(reader_module, name, return_value=value)
@@ -571,7 +566,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             patch.object(
                 reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(reader_module, "restickify_barrier", return_value=None),
             patch.object(
                 reader_module, "is_index_or_indirectly_accessed", return_value=False
             ),
@@ -620,7 +614,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             patch.object(
                 reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(reader_module, "restickify_barrier", return_value=None),
             patch.object(
                 reader_module, "is_index_or_indirectly_accessed", return_value=False
             ),
@@ -644,16 +637,11 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
 
 
 class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
-    """Issue #4655: the restickify barrier tests one committed division
-
-    (``op.iteration_space_ownership``) that reflects whatever a prior pass
-    happened to leave on the op, not any division the joint solver could
-    actually pick. On the joint path (``division_is_fixed=False``) that
-    committed division may disagree with a perfectly compatible candidate the
-    solver's own ``cd_parent_matches``/``constrain_residency`` gate would
-    later select, permanently barring a buffer the solver would otherwise
-    place. The fixed-division (placement) path has no such downstream gate,
-    so it must still apply the barrier up front.
+    """Issue #4655: a committed division (``op.iteration_space_ownership``)
+    reflects whatever a prior pass happened to leave on the op, not any division
+    the joint solver could actually pick, so residency bars no buffer a restickify
+    reads. The solver's own ``cd_parent_matches``/``constrain_residency`` gate
+    checks each division it may choose, a pinned one included.
     """
 
     def setUp(self):
@@ -671,7 +659,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "buf_user_deps": {},
         }
 
-    def test_joint_path_does_not_consult_the_barrier(self):
+    def test_joint_path_admits_a_buffer_every_rule_clears(self):
         with (
             patch.object(
                 reader_module, "op_output_good_for_lx_reuse", return_value=True
@@ -693,20 +681,8 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             patch.object(
                 reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(
-                reader_module,
-                "restickify_barrier",
-                return_value="read by restickify (local-read proof failed)",
-            ) as barrier,
         ):
             self.assertIsNone(residency_reason(division_is_fixed=False, **self.common))
-            barrier.assert_not_called()
-
-            self.assertEqual(
-                residency_reason(division_is_fixed=True, **self.common),
-                "read by restickify (local-read proof failed)",
-            )
-            barrier.assert_called_once()
 
 
 class TestEmptyLxEligibility(unittest.TestCase):

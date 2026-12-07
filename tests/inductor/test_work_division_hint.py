@@ -77,7 +77,8 @@ from torch_spyre._inductor.op_spec import (
 )
 from torch_spyre._inductor.pass_utils import PerCoreView
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
-import torch_spyre._inductor.scratchpad.sog.buffer_reader as reader_module
+from torch_spyre._inductor.scratchpad.sog.check import _reads_locally
+from torch_spyre._inductor.scratchpad.sog.steps import Restickify
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _iter_op_specs
 from torch_spyre._inductor.core_mapping import remap_work_division
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
@@ -818,49 +819,14 @@ def test_a_failed_solve_plans_nothing():
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
+    """A restickify reads a resident source locally only where it slices its read
+    with the source's physical owners: the same core count with rotated owners is
+    another core's bytes."""
     expected = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID, 8)),), num_cores=8)
     wrong = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID + 1, 8)),), num_cores=8)
-    producer = SimpleNamespace(name="source", get_name=lambda: "source")
-    restickify = SimpleNamespace(name="restickify", get_name=lambda: "restickify")
-    graph = SimpleNamespace(operations=[producer, restickify])
-    write = SimpleNamespace(name="source", is_indirect=lambda: False)
-    read = SimpleNamespace(name="source", is_indirect=lambda: False)
-
-    def read_writes(op):
-        if op is producer:
-            return SimpleNamespace(reads=[], writes=[write])
-        return SimpleNamespace(reads=[read], writes=[])
-
-    def prove(write_view, plans=(), *, enabled=True, structural_restickify=True):
-        with (
-            config.patch({"lx_planner_relayout": enabled}),
-            mock_patch.object(
-                reader_module,
-                "is_restickify_op",
-                return_value=structural_restickify,
-            ),
-            mock_patch.object(reader_module, "ComputedBuffer", SimpleNamespace),
-            mock_patch.object(reader_module, "MemoryDep", SimpleNamespace),
-            mock_patch.object(reader_module, "op_read_writes", side_effect=read_writes),
-            mock_patch.object(
-                reader_module,
-                "_per_core_view_on_buf",
-                side_effect=lambda op, *_args: (
-                    write_view if op is producer else expected,
-                    False,
-                    True,
-                ),
-            ),
-        ):
-            return reader_module.restickify_barrier(
-                graph, "source", [1], lx_relayout_plans=plans
-            )
-
-    assert prove(expected, enabled=False, structural_restickify=False) is None
-    assert prove(expected, enabled=False) == "read by restickify (cross-frame barrier)"
-    assert prove(expected) is None
-    assert prove(wrong) == "read by restickify (local-read proof failed)"
-    assert prove(wrong, [_relayout_plan("source", "restickify")]) is None
+    step = Restickify(name="restickify", read_view=expected)
+    assert _reads_locally(step, expected)
+    assert not _reads_locally(step, wrong)
 
 
 @config.patch(

@@ -24,7 +24,6 @@ class ResidencyChecks(Protocol):
     def empty(self) -> Optional[str]: ...
     def mutation(self) -> Optional[str]: ...
     def advancing(self) -> Optional[str]: ...
-    def restickify(self) -> Optional[str]: ...
     def extern(self) -> Optional[str]: ...
     def multi_output_extern(self) -> Optional[str]: ...
     def indirect(self) -> Optional[str]: ...
@@ -149,18 +148,6 @@ BUFFER_RESIDENCY_RULES = (
             "TestLoopCarryLxEligibility",
             "test_buffer_residency_adapter_rejection_strings",
         ),
-    ),
-    ResidencyRule(
-        "restickify",
-        "read by restickify",
-        lambda c: c.restickify(),
-        ("fixed divisions agree or exact local-read proof",),
-        (
-            "A transposed or uncertified local read may cross cores. The joint "
-            "solver checks each candidate division, so the committed-division "
-            "barrier can reject a valid candidate (#4655)."
-        ),
-        ("test_buffer_residency_adapter_rejection_strings",),
     ),
     ResidencyRule(
         "extern",

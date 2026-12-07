@@ -446,7 +446,6 @@ The checks, in evaluation order (the first failure is the reason reported):
 | `empty tensor` | A zero-sized tensor needs no LX reservation. | nonempty output | None | `TestEmptyLxEligibility` |
 | `mutation target` | Offset writes cannot use one fixed LX base. A counted-loop carry is accepted only when the solver also chooses its update division. | no mutation target | Counted-loop carry: `_is_loop_carry_storage` (joint division choice) | `TestLoopCarryLxEligibility` |
 | `tiled (advancing)` | LX addresses cannot use affine.apply symbols. The write or read advances per tile; the loop node supplies the tile geometry. | fixed LX address | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
-| `read by restickify` | A transposed or uncertified local read may cross cores. The joint solver checks each candidate division, so the committed-division barrier can reject a valid candidate (#4655). | fixed divisions agree or exact local-read proof | None | `test_buffer_residency_adapter_rejection_strings` |
 | `extern kernel user or live across extern kernel` | Extern kernels read HBM. PR #3683 added this guard; enable_lx_context_switching uses LxContextSwitchingPass to dump and restore LX around the call. | extern boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
 | `live across multi-output extern kernel` | Multi-output extern calls need HBM under either flag setting. LxContextSwitchingPass does not bracket them; the earlier extern guard handles the disabled case. | multi-output boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
 | `index tensor or indirectly accessed` | Data-dependent indices and the values they address resolve through HBM. | direct addressing | None | `test_buffer_residency_adapter_rejection_strings` |
@@ -463,7 +462,7 @@ This table comes from `BUFFER_RESIDENCY_RULES` in
 to update it. The allocator evaluates these rules in this order. An exception
 clears only its own rule. Storage, lifetime, capacity and later rules still apply.
 Reason labels group related diagnostics. A returned reason can include more
-detail, such as the restickify proof failure or the mismatched core division.
+detail, such as the mismatched core division.
 The adapter tests check the returned strings; the table does not replace them.
 
 Graph inputs use `input_residency_reason`. They also require boundary cloning,
@@ -476,8 +475,8 @@ separate gather of its **complete backing buffer**, with the original physical
 row stride preserved. The reader must not split K. Source and copy spans must
 be disjoint, and both must fit in frontend LX. Only the outermost stick axis
 may have an unused tail. Other offset, strided, partial, aliased or multi-reader
-cases remain excluded. The fixed placement path must already have a copy plan;
-the joint solver must guarantee the copy through its relayout decision.
+cases remain excluded. The joint solver guarantees the copy through its relayout
+decision.
 
 This untiled exception does not require same-tile-group relayout search.
 
