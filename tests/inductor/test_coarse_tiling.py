@@ -9543,8 +9543,6 @@ class TestHoistedInputClone(unittest.TestCase):
                         last_reader.name, lifetimes, starts
                     ),
                     parent_end=handoff_parent_end("x", lifetimes, ends),
-                    child_size_per_core=2048,
-                    parent_size_per_core=2048,
                 )
                 users = [gate, tail] if tail_reads_x else [gate]
                 entry = _hoisted_input_clone_entry(graph, "x", users)

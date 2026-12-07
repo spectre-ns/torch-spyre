@@ -345,10 +345,6 @@ def inplace_edge_ok(
     parent_device_layout: Any,
     child_start: int,
     parent_end: int,
-    child_size_per_core: Optional[int] = None,
-    parent_size_per_core: Optional[int] = None,
-    child_core_div_mismatch: bool = False,
-    division_invariant: bool = False,
 ) -> bool:
     """Whether ``parent_name`` may be reused in place by the child buffer.
 
@@ -362,31 +358,15 @@ def inplace_edge_ok(
       in-place relaxation relies on (see ``_check_in_place_relationships``).
       Callers pass ticks widened by counted-loop lifetime overrides
       (``handoff_child_start`` / ``handoff_parent_end``), so a buffer kept
-      live across a loop never qualifies;
-    - matching per-core footprint and no core-division mismatch on the child.
+      live across a loop never qualifies.
 
-    With ``division_invariant`` the last condition (per-core size + core-div) is
-    skipped: those depend on a core division the joint solver has not chosen
-    yet, so it enforces them itself (``eff_size`` equality + the
-    ``cd_parent_matches`` gate). Only the first three (division-invariant)
-    preconditions are checked.
-
-    This is the sole definition of a legal in-place edge, shared by the
-    placement path (``_determine_in_place``) and the co-optimizing path
-    (``_determine_in_place_division_invariant`` and the allocator's
-    ``_build_cd_bound_buffers``), so they cannot drift.
+    The per-core footprint and the core division depend on the division the solve
+    chooses, so the solve matches them itself (``cd_parent_matches``).
     """
-    base_ok = (
+    return (
         parent_name in child_pointwise_inputs
         and child_device_layout == parent_device_layout
         and parent_end == child_start
-    )
-    if division_invariant:
-        return base_ok
-    return (
-        base_ok
-        and child_size_per_core == parent_size_per_core
-        and not child_core_div_mismatch
     )
 
 
@@ -681,57 +661,6 @@ def input_residency_reason(
     return None
 
 
-def _placement_in_place_candidates(
-    graph: GraphLowering,
-    mem_usage: dict,
-    lifetimes: dict[str, list[int]],
-    reasons: dict[str, Optional[str]],
-    lifetime_start_overrides: dict[str, int],
-    lifetime_end_overrides: dict[str, int],
-) -> dict[str, list[str]]:
-    """In-place reuse candidates: ``buf -> [inputs whose slot it may take]``.
-
-    Only buffers that may actually reside are considered on either side of
-    the pair. A barred buffer has no LX slot to hand over or inherit, so
-    pairing with one is meaningless -- and it would let two unsized (-1)
-    sentinels match each other on size.
-    """
-    allow_inplace: dict[str, list[str]] = {}
-    in_place_allowed = {
-        op.name: op_inputs_good_for_lx_inplace(op) for op in graph.operations
-    }
-    for buf_name, info in mem_usage.items():
-        allow_inplace[buf_name] = []
-        if not in_place_allowed.get(buf_name):
-            continue
-        if reasons.get(buf_name) is not None or not lifetimes.get(buf_name):
-            continue
-        out_start = handoff_child_start(buf_name, lifetimes, lifetime_start_overrides)
-        out_ten_layout = graph.get_buffer(buf_name).get_layout().device_layout
-        out_size = info["size_per_core"]
-        for input_buf in info["op_inputs"]:
-            if input_buf not in mem_usage or not lifetimes[input_buf]:
-                continue
-            if reasons.get(input_buf) is not None:
-                continue
-            in_ten_layout = graph.get_buffer(input_buf).get_layout().device_layout
-            if inplace_edge_ok(
-                child_pointwise_inputs=in_place_allowed[buf_name],
-                parent_name=input_buf,
-                child_size_per_core=out_size,
-                parent_size_per_core=mem_usage[input_buf]["size_per_core"],
-                child_device_layout=out_ten_layout,
-                parent_device_layout=in_ten_layout,
-                child_start=out_start,
-                parent_end=handoff_parent_end(
-                    input_buf, lifetimes, lifetime_end_overrides
-                ),
-                child_core_div_mismatch=info["core_div_mismatch"],
-            ):
-                allow_inplace[buf_name].append(input_buf)
-    return allow_inplace
-
-
 def _division_invariant_in_place_candidates(
     graph: GraphLowering,
     mem_usage: dict,
@@ -777,13 +706,11 @@ def _division_invariant_in_place_candidates(
             if not hasattr(in_layout, "device_layout"):
                 continue
             in_ten_layout = in_layout.device_layout
-            # The division-invariant edge gate (layout match + single handoff
-            # tick; per-core size and core-division deferred to the solver). The
-            # ``division_invariant`` mode also applies the per-input
-            # pointwise-eligibility test (``input_buf in in_place_allowed``): for
-            # pointwise-tagged ops that is every read (a no-op), but for a
-            # non-tagged Pointwise op it drops an input read at a different index
-            # than the output write -- which must not be aliased over the output.
+            # The edge gate also applies the per-input pointwise-eligibility test
+            # (``input_buf in in_place_allowed``): for pointwise-tagged ops that is
+            # every read (a no-op), but for a non-tagged Pointwise op it drops an
+            # input read at a different index than the output write -- which must
+            # not be aliased over the output.
             if inplace_edge_ok(
                 child_pointwise_inputs=in_place_allowed[buf_name],
                 parent_name=input_buf,
@@ -793,7 +720,6 @@ def _division_invariant_in_place_candidates(
                 parent_end=handoff_parent_end(
                     input_buf, lifetimes, lifetime_end_overrides
                 ),
-                division_invariant=True,
             ):
                 allow_inplace[buf_name].append(input_buf)
     return allow_inplace
@@ -897,51 +823,6 @@ class _Reader:
             decides_lx_relayouts=self.options.decides_lx_relayouts,
         )
 
-    def _reverse_in_place_parents(self, in_place: dict[str, list[str]]) -> None:
-        """Let a graph input's last consumer reuse the clone's LX slot in place.
-
-        The op at the clone's last-use tick both reads the clone and writes its
-        own output, so the single-handoff-tick invariant holds for that consumer
-        alone (enforced by ``inplace_edge_ok``'s ``parent_end == child_start``
-        check). Only when the clone can actually reside and the consumer is a
-        built candidate with matching per-core size, device layout, a pointwise
-        producer, and no core-division mismatch is there anything safe to merge.
-        """
-        graph = self.lowering
-        for input_name in graph.graph_input_names:
-            uses = self.lifetimes.get(input_name, [])
-            if not uses or self.input_reason(input_name) is not None:
-                continue
-            consumer_op = graph.operations[uses[-1]]
-            consumer = consumer_op.name
-            if (
-                consumer not in self.mem_usage
-                or not self.lifetimes.get(consumer)
-                or input_name in in_place[consumer]
-            ):
-                continue
-            # A multi-output op (e.g. max/aminmax) carries a MultiOutputLayout with
-            # no single ``device_layout``, so it cannot alias one input clone in
-            # place.
-            consumer_layout = graph.get_buffer(consumer).get_layout()
-            input_layout = graph.get_buffer(input_name).layout
-            if not hasattr(consumer_layout, "device_layout") or not hasattr(
-                input_layout, "device_layout"
-            ):
-                continue
-            if inplace_edge_ok(
-                child_pointwise_inputs=op_inputs_good_for_lx_inplace(consumer_op),
-                parent_name=input_name,
-                child_size_per_core=max(0, self.mem_usage[consumer]["size_per_core"]),
-                parent_size_per_core=self.input_footprint(input_name),
-                child_device_layout=consumer_layout.device_layout,
-                parent_device_layout=input_layout.device_layout,
-                child_start=handoff_child_start(consumer, self.lifetimes, self.starts),
-                parent_end=handoff_parent_end(input_name, self.lifetimes, self.ends),
-                child_core_div_mismatch=self.mem_usage[consumer]["core_div_mismatch"],
-            ):
-                in_place[consumer].append(input_name)
-
     def input_reason(self, name: str) -> Optional[str]:
         if name not in self._input_reasons:
             self._input_reasons[name] = input_residency_reason(
@@ -963,15 +844,9 @@ class _Reader:
         operations = graph.operations
         tick_of = {op.name: i for i, op in enumerate(operations)}
         reasons = {name: self._reason(name, tileable=False) for name in self.mem_usage}
-        if self.division_is_fixed:
-            in_place = _placement_in_place_candidates(
-                graph, self.mem_usage, self.lifetimes, reasons, self.starts, self.ends
-            )
-            self._reverse_in_place_parents(in_place)
-        else:
-            in_place = _division_invariant_in_place_candidates(
-                graph, self.mem_usage, self.lifetimes, self.starts, self.ends
-            )
+        in_place = _division_invariant_in_place_candidates(
+            graph, self.mem_usage, self.lifetimes, self.starts, self.ends
+        )
         held = {
             name for name, plan in self.drain_plans.items() if plan.collective is None
         }
@@ -988,9 +863,7 @@ class _Reader:
                 for name, plan in self.drain_plans.items()
             },
         )
-        clone_inputs = (
-            {} if self.division_is_fixed else input_clone_in_place_inputs(graph)
-        )
+        clone_inputs = input_clone_in_place_inputs(graph)
         for name, info in self.mem_usage.items():
             uses = self.lifetimes.get(name, [])
             bar = untiled_residency_bar(name, uses, self.output_names)
