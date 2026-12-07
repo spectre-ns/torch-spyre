@@ -59,7 +59,7 @@ REDUCED = Axis(sympy.Symbol("d1"), sympy.Integer(8), reduction=True)
 
 def chain(count=3, **fields):
     """``count`` pointwise nodes where node i reads node i-1."""
-    graph = SpyreOptimizationGraph(division_is_fixed=True)
+    graph = SpyreOptimizationGraph()
     nodes = []
     for i in range(count):
         ports = (
@@ -165,7 +165,6 @@ def test_the_message_of_a_rule_violation_lists_every_violation():
 
 def test_every_op_the_solve_divided_is_committed():
     graph, (first, second, _) = chain()
-    graph.division_is_fixed = False
     first.work_split = WorkSplit(((ROWS, 2),))
     second.work_split = WorkSplit(((ROWS, 4),))
     lowering = lowering_of(graph, deferred={"n1"})
@@ -183,7 +182,6 @@ def test_every_op_the_solve_divided_is_committed():
 
 def test_an_op_the_graph_does_not_model_is_committed_the_division_it_was_given():
     graph, _ = chain(count=1)
-    graph.division_is_fixed = False
     graph.add(OpaqueNode(name="n9", layout=None, inputs=(), out=None))
     opaque = graph.nodes[-1]
     opaque.division = {ROWS.symbol: 4, REDUCED.symbol: 1}
@@ -196,13 +194,18 @@ def test_an_op_the_graph_does_not_model_is_committed_the_division_it_was_given()
     ] == [("n9", {ROWS.symbol: 4, REDUCED.symbol: 1})]
 
 
-def test_an_allocator_that_keeps_the_committed_division_commits_none():
+def test_a_pinned_division_is_committed_like_any_other():
     graph, (first, _, _) = chain()
     first.work_split = WorkSplit(((ROWS, 2),))
     lowering = lowering_of(graph)
+    for op in lowering.operations:
+        op.iteration_space_ownership = SimpleNamespace(work_slices={ROWS.symbol: 2})
     editor = MagicMock()
     _commit_divisions(graph, lowering, editor, {})
-    editor.commit_division.assert_not_called()
+    assert [
+        (call.args[0].name, call.args[1])
+        for call in editor.commit_division.call_args_list
+    ] == [("n0", {ROWS.symbol: 2})]
 
 
 def test_a_cut_copy_takes_the_output_division_of_the_op_it_drains():

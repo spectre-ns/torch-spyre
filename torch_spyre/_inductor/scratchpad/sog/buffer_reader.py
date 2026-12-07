@@ -63,7 +63,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     calculate_liveness,
     clone_at_graph_boundaries,
     counted_loop_lifetime_overrides,
-    get_ncores_for_buffers,
     get_op_pointwise_inputs,
     is_empty_tiled_layout,
     mem_usage_by_buf,
@@ -205,18 +204,6 @@ def untiled_residency_bar(
     return None
 
 
-def input_footprint(graph: GraphLowering, name: str, ncores: dict[str, int]) -> int:
-    """Per-core LX footprint of a cloned graph input, or 0 when it has no
-    computable one (in which case ``input_residency_reason`` has already
-    barred it, so the value is never used)."""
-    layout = getattr(graph.get_buffer(name), "layout", None)
-    dev_layout = getattr(layout, "device_layout", None)
-    num_cores = ncores.get(name, -1)
-    if dev_layout is None or num_cores < 1:
-        return 0
-    return get_device_size_in_bytes(dev_layout) // num_cores
-
-
 def inplace_edge_ok(
     *,
     child_pointwise_inputs: list[str],
@@ -265,9 +252,6 @@ class _BufferResidencyChecks:
     mutated_buffers: set[str]
     graph_output_names: set[str]
     reinterpret_output_names: set[str]
-    ncores: dict[str, int]
-    ncores_reasons: dict[str, str]
-    division_is_fixed: bool
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]]
     drain_plans: Collection[str]
     tileable: bool
@@ -290,9 +274,7 @@ class _BufferResidencyChecks:
         return None
 
     def mutation(self) -> Optional[str]:
-        self._loop_carry = not self.division_is_fixed and _is_loop_carry_storage(
-            self.op
-        )
+        self._loop_carry = _is_loop_carry_storage(self.op)
         return "mutation target" if self.name in self.mutated_buffers else None
 
     def loop_carry(self) -> bool:
@@ -348,7 +330,6 @@ class _BufferResidencyChecks:
             config.lx_planner_relayout
             and not config.ktir_emitter
             and prefix_lx_gather_source(self.graph, self.name, self.uses)
-            and not self.division_is_fixed
             and self.decides_lx_relayouts
             and config.lx_solver_relayout
         )
@@ -367,12 +348,6 @@ class _BufferResidencyChecks:
 
     def local_subrange(self) -> bool:
         return local_lx_subrange_source(self.graph, self.name, self.uses)
-
-    def core_division(self) -> Optional[str]:
-        if self.division_is_fixed and self.ncores.get(self.name, -1) < 0:
-            reason = self.ncores_reasons.get(self.name, "core div mismatch")
-            return f"core div mismatch: {reason}"
-        return None
 
     def untiled(self) -> Optional[str]:
         if not self.tileable:
@@ -394,9 +369,6 @@ def residency_reason(
     mutated_buffers: set[str],
     graph_output_names: set[str],
     reinterpret_output_names: set[str],
-    ncores: dict[str, int],
-    ncores_reasons: dict[str, str],
-    division_is_fixed: bool,
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]],
     drain_plans: Collection[str] = (),
     tileable: bool = False,
@@ -408,7 +380,7 @@ def residency_reason(
     everything below assumes a placeable ``ComputedBuffer``; the back-gap
     probe comes last because it touches ``device_layout`` and is the most
     expensive. The graph-wide facts (``mutated_buffers``,
-    ``graph_output_names``, ``ncores`` ...) are computed once per solve and
+    ``graph_output_names`` ...) are computed once per solve and
     passed in, so this stays O(1) in the graph.
 
     Args:
@@ -417,10 +389,6 @@ def residency_reason(
             :func:`input_residency_reason`).
         uses: ``name``'s liveness (the op indices where it is accessed).
         op: ``name``'s producing op, or ``None`` if it has none.
-        division_is_fixed: True on the placement path, where each op's core
-            division was committed upstream and a mismatch between a buffer's
-            users is fatal. False on the joint path, where the solver chooses
-            the division and its slicing gate decides instead.
         buf_user_deps: every buffer's ``(op, dep)`` users, from
             :func:`_get_buffer_user_deps`, for the read-side advancing check.
         tileable: the solve may tile ``name``'s op, which skips the
@@ -436,9 +404,6 @@ def residency_reason(
             mutated_buffers,
             graph_output_names,
             reinterpret_output_names,
-            ncores,
-            ncores_reasons,
-            division_is_fixed,
             buf_user_deps,
             drain_plans,
             tileable,
@@ -453,9 +418,6 @@ def input_residency_reason(
     uses: list[int],
     *,
     mutated_buffers: Collection[str],
-    ncores: Optional[dict[str, int]] = None,
-    ncores_reasons: Optional[dict[str, str]] = None,
-    division_is_fixed: bool,
 ) -> Optional[str]:
     """The residency verdict for a *graph input*, which is pinned by cloning
     it into LX rather than by placing it directly.
@@ -469,10 +431,6 @@ def input_residency_reason(
 
     An input the graph writes in place is refused: the write lands in HBM, so
     the clone would be stale for every later read.
-
-    ``ncores``/``ncores_reasons`` are consulted only on the placement path
-    (``division_is_fixed``); the joint path defers the core division to the
-    solver and passes neither.
     """
     if not clone_at_graph_boundaries():
         return "graph input (no clone)"
@@ -498,9 +456,6 @@ def input_residency_reason(
         return "partial/offset read"
     if read_after_mutation(graph, name, uses):
         return "read after in-place mutation"
-    if division_is_fixed and (ncores or {}).get(name, -1) < 0:
-        reason = (ncores_reasons or {}).get(name, "core div mismatch")
-        return f"core div mismatch: {reason}"
     if _would_produce_lx_back_gap(graph, name, uses):
         return "lx back gap"
     return None
@@ -596,12 +551,10 @@ class _Reader:
     def __init__(
         self,
         lowering: GraphLowering,
-        division_is_fixed: bool,
         options: SolveReadOptions,
         drain_plans: Mapping[str, DrainPlan],
     ) -> None:
         self.lowering = lowering
-        self.division_is_fixed = division_is_fixed
         self.options = options
         self.drain_plans = drain_plans
         self.lifetimes = calculate_liveness(lowering)
@@ -618,13 +571,6 @@ class _Reader:
         self.op_by_name = {op.name: op for op in lowering.operations}
         self.buf_user_deps = _get_buffer_user_deps(lowering)
         self._input_reasons: dict[str, Optional[str]] = {}
-        self.ncores: dict[str, int] = {}
-        self.ncores_reasons: dict[str, str] = {}
-        self.lx_views: dict = {}
-        if division_is_fixed:
-            self.ncores, self.ncores_reasons, self.lx_views = get_ncores_for_buffers(
-                lowering
-            )
 
     def _reason(self, name: str, *, tileable: bool) -> Optional[str]:
         return residency_reason(
@@ -635,11 +581,8 @@ class _Reader:
             mutated_buffers=self.mutated,
             graph_output_names=self.output_names,
             reinterpret_output_names=self.reinterpret_output_names,
-            ncores=self.ncores,
-            ncores_reasons=self.ncores_reasons,
-            division_is_fixed=self.division_is_fixed,
             buf_user_deps=self.buf_user_deps,
-            drain_plans=self.drain_plans if not self.division_is_fixed else (),
+            drain_plans=self.drain_plans,
             tileable=tileable,
             decides_lx_relayouts=self.options.decides_lx_relayouts,
         )
@@ -651,14 +594,8 @@ class _Reader:
                 name,
                 self.lifetimes.get(name, []),
                 mutated_buffers=self.mutated,
-                ncores=self.ncores,
-                ncores_reasons=self.ncores_reasons,
-                division_is_fixed=self.division_is_fixed,
             )
         return self._input_reasons[name]
-
-    def input_footprint(self, name: str) -> int:
-        return input_footprint(self.lowering, name, self.ncores)
 
     def read(self) -> SolveFacts:
         graph = self.lowering
@@ -693,16 +630,12 @@ class _Reader:
                 uses=tuple(uses),
                 read_names=tuple(info["op_inputs"]),
                 size=info["size"],
-                size_per_core=info["size_per_core"],
-                lx_view=self.lx_views.get(name),
                 start_override=self.starts.get(name),
                 end_override=self.ends.get(name),
                 drain_held=name in held,
                 residency_reason=reasons[name],
                 tiled_residency_reason=(
-                    reasons[name]
-                    if bar is None or self.division_is_fixed
-                    else self._reason(name, tileable=True)
+                    reasons[name] if bar is None else self._reason(name, tileable=True)
                 ),
                 untiled_bar=bar,
                 in_place_parents=tuple(in_place.get(name, ())),
@@ -717,10 +650,6 @@ class _Reader:
                 size=-1
                 if device_layout is None
                 else get_device_size_in_bytes(device_layout),
-                size_per_core=self.input_footprint(name)
-                if self.division_is_fixed and uses
-                else -1,
-                lx_view=self.lx_views.get(name),
                 start_override=self.starts.get(name),
                 end_override=self.ends.get(name),
                 residency_reason=self.input_reason(name),
@@ -731,9 +660,8 @@ class _Reader:
 def read_solve_facts(
     lowering: GraphLowering,
     *,
-    division_is_fixed: bool,
     options: SolveReadOptions,
     drain_plans: Mapping[str, DrainPlan],
 ) -> SolveFacts:
     """Read what the solve needs of every buffer from the lowering, once."""
-    return _Reader(lowering, division_is_fixed, options, drain_plans).read()
+    return _Reader(lowering, options, drain_plans).read()

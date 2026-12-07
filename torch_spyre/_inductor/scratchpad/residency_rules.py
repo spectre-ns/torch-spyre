@@ -30,7 +30,6 @@ class ResidencyChecks(Protocol):
     def reinterpret_output(self) -> Optional[str]: ...
     def mutated_output(self) -> Optional[str]: ...
     def partial_read(self) -> Optional[str]: ...
-    def core_division(self) -> Optional[str]: ...
     def untiled(self) -> Optional[str]: ...
     def back_gap(self) -> Optional[str]: ...
     def loop_carry(self) -> bool: ...
@@ -235,17 +234,6 @@ BUFFER_RESIDENCY_RULES = (
                 ("test_registry_exception_keeps_later_guards",),
             ),
         ),
-    ),
-    ResidencyRule(
-        "core_division",
-        "core div mismatch: ...",
-        lambda c: c.core_division(),
-        ("compatible fixed division",),
-        (
-            "Fixed divisions must agree across users. The joint solver chooses "
-            "compatible divisions instead of rejecting a provisional mismatch."
-        ),
-        ("test_buffer_residency_adapter_rejection_strings",),
     ),
     ResidencyRule(
         "untiled",

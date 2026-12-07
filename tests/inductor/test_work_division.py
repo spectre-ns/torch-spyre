@@ -308,9 +308,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             mutated_buffers={"buf"},
             graph_output_names={"buf"},
             reinterpret_output_names=set(),
-            ncores={"buf": 32},
-            ncores_reasons={},
-            division_is_fixed=False,
             buf_user_deps={},
             drain_plans=(),
             tileable=False,
@@ -363,9 +360,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 mutated_buffers=set(),
                 graph_output_names=set(),
                 reinterpret_output_names=set(),
-                ncores={"buf": 32},
-                ncores_reasons={},
-                division_is_fixed=False,
                 buf_user_deps={},
                 drain_plans=(),
                 tileable=False,
@@ -410,14 +404,13 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ),
             ("reinterpret_output", None, "graph output is a ReinterpretView"),
             ("partial_read", "buffer_not_read_in_full", "partial/offset read"),
-            ("core_division", None, "core div mismatch: reader"),
             ("untiled", None, "graph output (no clone)"),
             ("untiled", None, "no consumer reads it from LX"),
             ("back_gap", "_would_produce_lx_back_gap", "lx back gap"),
         )
         for rule, predicate, expected in cases:
             with self.subTest(rule=rule, expected=expected), ExitStack() as stack:
-                if rule not in ("core_division", "untiled"):
+                if rule != "untiled":
                     metadata = next(r for r in BUFFER_RESIDENCY_RULES if r.name == rule)
                     self.assertEqual(expected, metadata.reason)
                 op = _computed_buffer((64, 64), name="buf")
@@ -429,9 +422,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "mutated_buffers": set(),
                     "graph_output_names": set(),
                     "reinterpret_output_names": set(),
-                    "ncores": {"buf": 32},
-                    "ncores_reasons": {},
-                    "division_is_fixed": True,
                     "buf_user_deps": {},
                 }
                 stack.enter_context(
@@ -480,9 +470,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                             return_value=False,
                         )
                     )
-                elif rule == "core_division":
-                    common["ncores"]["buf"] = -1
-                    common["ncores_reasons"]["buf"] = "reader"
                 elif rule == "untiled":
                     if expected == "graph output (no clone)":
                         common["graph_output_names"].add("buf")
@@ -530,7 +517,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             )
             self.assertFalse(op_output_good_for_lx_reuse(op))
 
-    def test_only_joint_solver_accepts_tagged_loop_carry_mutation_target(self):
+    def test_only_a_tagged_loop_carry_mutation_target_is_accepted(self):
         ordinary = _computed_buffer((64, 64), name="carry")
         graph = _residency_graph(ordinary)
         common = {
@@ -540,9 +527,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "mutated_buffers": {"carry"},
             "graph_output_names": set(),
             "reinterpret_output_names": set(),
-            "ncores": {},
-            "ncores_reasons": {},
-            "division_is_fixed": False,
             "buf_user_deps": {},
         }
         self.assertEqual(
@@ -571,19 +555,13 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ),
         ):
             self.assertIsNone(residency_reason(op=carry, **common))
-            common["division_is_fixed"] = True
-            self.assertEqual(
-                residency_reason(op=carry, **common),
-                "mutation target",
-            )
 
     def test_mutated_graph_output_clears_only_with_validated_drain_plan(self):
         """The graph-output-mutation refusal is lifted only by a validated plan.
 
         This is the exact guard that pins a returned ``for_each_tile``
         accumulator to HBM today (refusal reason "graph output mutated
-        after production").  A ``drain_plans`` entry clears it; the plan is
-        never produced on the fixed-division (placement) path, and the
+        after production").  A ``drain_plans`` entry clears it; the
         pre-existing mutation-target refusal above it is untouched.
         """
         carry = self._tagged_carry()
@@ -595,9 +573,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "mutated_buffers": {"carry"},
             "graph_output_names": {"carry"},
             "reinterpret_output_names": set(),
-            "ncores": {},
-            "ncores_reasons": {},
-            "division_is_fixed": False,
             "buf_user_deps": {},
         }
         with (
@@ -627,13 +602,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             self.assertIsNone(
                 residency_reason(op=carry, drain_plans={"carry"}, **common)
             )
-            # The placement path never receives plans, but even if one leaked,
-            # the earlier mutation-target refusal still fires first.
-            common["division_is_fixed"] = True
-            self.assertEqual(
-                residency_reason(op=carry, drain_plans={"carry"}, **common),
-                "mutation target",
-            )
 
 
 class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
@@ -654,8 +622,6 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "mutated_buffers": set(),
             "graph_output_names": set(),
             "reinterpret_output_names": set(),
-            "ncores": {},
-            "ncores_reasons": {},
             "buf_user_deps": {},
         }
 
@@ -682,7 +648,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
                 reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
         ):
-            self.assertIsNone(residency_reason(division_is_fixed=False, **self.common))
+            self.assertIsNone(residency_reason(**self.common))
 
 
 class TestEmptyLxEligibility(unittest.TestCase):
@@ -720,7 +686,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
             reader_module, "clone_at_graph_boundaries", return_value=True
         ):
             reason = input_residency_reason(
-                graph, "value", [0, 1], mutated_buffers=set(), division_is_fixed=False
+                graph, "value", [0, 1], mutated_buffers=set()
             )
         self.assertEqual(reason, "empty tensor")
         with patch.object(
@@ -734,9 +700,6 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 mutated_buffers=set(),
                 graph_output_names=set(),
                 reinterpret_output_names=set(),
-                ncores={},
-                ncores_reasons={},
-                division_is_fixed=False,
                 buf_user_deps={},
             )
         self.assertEqual(reason, "empty tensor")
@@ -744,7 +707,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
 
 class TestMutatedInputLxEligibility(unittest.TestCase):
     def test_input_written_in_place_is_not_cloned(self):
-        """Both planners refuse to clone a graph input the graph writes in place."""
+        """The planner refuses to clone a graph input the graph writes in place."""
         nonempty = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -758,18 +721,12 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
         with patch.object(
             reader_module, "clone_at_graph_boundaries", return_value=True
         ):
-            for division_is_fixed in (False, True):
-                with self.subTest(division_is_fixed=division_is_fixed):
-                    self.assertEqual(
-                        input_residency_reason(
-                            nonempty,
-                            "value",
-                            [0, 1],
-                            mutated_buffers={"value"},
-                            division_is_fixed=division_is_fixed,
-                        ),
-                        "mutation target",
-                    )
+            self.assertEqual(
+                input_residency_reason(
+                    nonempty, "value", [0, 1], mutated_buffers={"value"}
+                ),
+                "mutation target",
+            )
             # Writing a different buffer does not refuse this input.
             self.assertEqual(
                 input_residency_reason(
@@ -777,7 +734,6 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     "value",
                     [0, 1],
                     mutated_buffers={"other"},
-                    division_is_fixed=False,
                 ),
                 "empty tensor",
             )
@@ -4099,9 +4055,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
 
             program = LoopProgram(graph)
-            plans = boundary_clones_module.validated_drain_plans(
-                graph, division_is_fixed=False, program=program
-            )
+            plans = boundary_clones_module.validated_drain_plans(graph, program=program)
             optimization_graph = self._optimization_graph(
                 graph, mem_usage, residency, plans
             )
@@ -4396,7 +4350,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             ):
                 return boundary_clones_module.validated_drain_plans(
                     graph,
-                    division_is_fixed=False,
                     program=LoopProgram(graph),
                 )
 
@@ -6708,13 +6661,17 @@ class TestResidencyRuleRegistry(unittest.TestCase):
         checks.advancing = lambda: None
         checks.partial_read = lambda: "partial/offset read"
         checks.prefix_gather = lambda: True
-        checks.core_division = lambda: "core div mismatch: reader"
-        self.assertEqual(buffer_residency_reason(checks), "core div mismatch: reader")
+        checks.untiled = lambda: "no consumer reads it from LX"
+        self.assertEqual(
+            buffer_residency_reason(checks), "no consumer reads it from LX"
+        )
         checks.prefix_gather = lambda: False
         checks.local_subrange = lambda: False
         self.assertEqual(buffer_residency_reason(checks), "partial/offset read")
         checks.local_subrange = lambda: True
-        self.assertEqual(buffer_residency_reason(checks), "core div mismatch: reader")
+        self.assertEqual(
+            buffer_residency_reason(checks), "no consumer reads it from LX"
+        )
         checks.local_subrange = lambda: False
         checks.mutated_output = lambda: "graph output mutated after production"
         checks.drain = lambda: True

@@ -220,26 +220,17 @@ def counted_loop_lifetime_end_overrides(graph: GraphLowering) -> dict[str, int]:
     return counted_loop_lifetime_overrides(graph)[1]
 
 
-def mem_usage_by_buf(
-    graph: GraphLowering,
-    cache: Optional[dict] = None,
-) -> dict:
+def mem_usage_by_buf(graph: GraphLowering) -> dict:
     """
     Get a summary of memory usage of each operation.
     Includes detailed info of individual buf, e.g. mem_usage[<buf_name>],
-    which has "size_per_core", "size", "core_div_mismatch", "op_inputs" fields
-    NOTE:
-    if a buf is not in core_div_mismatch => it has no users => graph output
+    which has "size" and "op_inputs" fields
     """
-    # The mismatch reasons are surfaced by the residency path; here only the
-    # per-buffer core count (with -1 marking a mismatch) drives mem_usage.
-    num_cores_per_op, _, _ = get_ncores_for_buffers(graph, cache)
     mem_usage: dict = {}
 
     for op in graph.operations:
         buf_name = op.name
         buf = graph.get_buffer(buf_name)
-        num_cores = num_cores_per_op.get(buf_name, -1)
         rw = op_read_writes(op)
         layout = buf.layout
         # Only ComputedBuffers backed by a real Spyre device layout
@@ -257,19 +248,11 @@ def mem_usage_by_buf(
         ):
             mem_usage[buf_name] = {
                 "size": -1,
-                # Unsized sentinel (mirrors "size"); the core_div_mismatch flag
-                # below carries validity, so no arithmetic on num_cores here.
-                "size_per_core": -1,
-                "core_div_mismatch": num_cores < 0,
                 "op_inputs": [dep.name for dep in rw.reads],
             }
             continue
-        dev_layout = layout.device_layout
-        dev_size = get_device_size_in_bytes(dev_layout)
         mem_usage[buf_name] = {
-            "size": dev_size,
-            "size_per_core": dev_size // num_cores,
-            "core_div_mismatch": num_cores < 0,
+            "size": get_device_size_in_bytes(layout.device_layout),
             "op_inputs": [dep.name for dep in rw.reads],
         }
 

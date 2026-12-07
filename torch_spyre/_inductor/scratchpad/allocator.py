@@ -406,7 +406,6 @@ def _build_optimization_graph(
     with timing_recorder.stage("stage:Scratchpad:build_graph"):
         return Builder(hardware).build(
             lowering,
-            division_is_fixed=False,
             solve=SolveReadOptions(
                 family.decides_lx_relayouts(),
                 RelayoutPricing(hardware.lx_bytes, _COST_PARAMS),
@@ -1316,10 +1315,8 @@ def _division_space(
 def _eligible_clone_inputs(graph: SpyreOptimizationGraph) -> list[str]:
     """Graph inputs eligible to be cloned into LX.
 
-    The same shared predicate the placement path's input loop uses, with
-    ``division_is_fixed=False``: the core division is deferred to the solver,
-    since a clone can take any division for which some valid choice
-    satisfies all its children. That constraint is enforced by requiring
+    The core division is deferred to the solver, since a clone can take any
+    division for which some valid choice satisfies all its children. That constraint is enforced by requiring
     each child to match the parent, not by pre-rejecting here.
     """
     facts = solve_facts(graph)

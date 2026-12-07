@@ -195,13 +195,11 @@ def _is_reinterpret_output_entry(entry: Any) -> bool:
 
 
 def validated_drain_plans(
-    graph: GraphLowering, *, division_is_fixed: bool, program: LoopProgram
+    graph: GraphLowering, *, program: LoopProgram
 ) -> dict[str, DrainPlan]:
     """The validated post-loop materialization plan for every eligible carry.
 
-    Returns ``{}`` unless boundary cloning is on and the joint path (which can
-    choose the update's division) is running; the placement path keeps today's
-    refusal.  A storage is planned only if every predicate holds, and any
+    Returns ``{}`` unless boundary cloning is on.  A storage is planned only if every predicate holds, and any
     failure means that storage is simply absent from the plan -- every consumer
     then keeps today's behavior (the carry stays in HBM and no clone is ever
     created):
@@ -241,7 +239,7 @@ def validated_drain_plans(
     residency and ownership, and an HBM selection emits no copy at all.
     """
 
-    if division_is_fixed or not clone_at_graph_boundaries():
+    if not clone_at_graph_boundaries():
         return {}
     fx_graph = getattr(graph, "graph", None)
     if fx_graph is None:

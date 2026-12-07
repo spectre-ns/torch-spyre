@@ -29,6 +29,7 @@ from torch_spyre._inductor.scratchpad.sog.apply_plan import (
     _write_sticks,
 )
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
+from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.keep_pre_solve import (
     keep_pre_solve_decisions,
@@ -263,9 +264,18 @@ def test_a_restickify_placed_beside_one_already_in_the_program_is_refused(loweri
         _insert_restickify_steps(graph, lowering, editor=None)
 
 
-def test_a_restickify_is_not_inserted_where_the_work_division_is_fixed(lowering):
-    graph, nodes = solved_graph(lowering)
-    graph.division_is_fixed = True
-    place_restickifies(nodes, "e")
-    with pytest.raises(Unsupported, match="work division the solve chooses"):
-        _insert_restickify_steps(graph, lowering, editor=None)
+def test_a_restickify_is_inserted_where_every_work_division_is_pinned(ir, lowering):
+    menus = DivisionMenus(tilings_from_menu=False, pin_all=True)
+    graph = Builder(SPYRE_V1).build(lowering, menus=menus, solve_sticks=True)
+    keep_pre_solve_decisions(graph)
+    nodes = {node.name: node for node in graph.nodes}
+    pinned = nodes["e"].work_split
+    nodes["e"].stick = 0
+    nodes["out"].stick = 0
+    placed = place_restickifies(nodes, "e")
+    _write_sticks(graph, lowering)
+
+    _insert_restickify_steps(graph, lowering, RecordingEditor(ir))
+    assert [step.pinned for step in placed["e"]] == [True, True]
+    assert graph.step(placed["e"][-1]) + 1 == graph.step(nodes["e"])
+    assert nodes["e"].work_split == pinned
