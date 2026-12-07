@@ -1898,34 +1898,28 @@ class TestFamilyCapabilities(unittest.TestCase):
 
 class TestInplaceEdgeGate(unittest.TestCase):
     """Unit tests for ``inplace_edge_ok``, the sole predicate
-    defining a legal in-place edge (shared by the normal producer path and the
-    graph-input clone reverse-parent path, issue #3212)."""
+    defining a legal in-place edge (issue #3212)."""
 
     def _base_kwargs(self) -> dict:
         layout = ("device-layout-sentinel",)
         return dict(
             child_pointwise_inputs=["p"],
             parent_name="p",
-            child_size_per_core=128,
-            parent_size_per_core=128,
             child_device_layout=layout,
             parent_device_layout=layout,
             child_start=5,
             parent_end=5,
-            child_core_div_mismatch=False,
         )
 
     def test_all_conditions_met(self):
         self.assertTrue(inplace_edge_ok(**self._base_kwargs()))
 
     def test_each_condition_blocks_edge(self):
-        # Each entry flips exactly one of the five conditions to failing.
+        # Each entry flips exactly one of the three conditions to failing.
         for label, overrides in {
             "parent not a pointwise input": {"child_pointwise_inputs": []},
-            "per-core size mismatch": {"parent_size_per_core": 127},
             "device-layout mismatch": {"parent_device_layout": ("other",)},
             "not single handoff tick": {"parent_end": 4},
-            "child core-division mismatch": {"child_core_div_mismatch": True},
         }.items():
             with self.subTest(label):
                 kwargs = self._base_kwargs()
@@ -1935,20 +1929,11 @@ class TestInplaceEdgeGate(unittest.TestCase):
                     f"edge should be forbidden when: {label}",
                 )
 
-    def test_division_invariant_defers_size_and_core_div(self):
-        # Under division_invariant (the co-optimizing path), the per-core size match
-        # and core-division check are deferred to the solver, so a mismatch there is
-        # ignored -- but the division-invariant preconditions still gate.
-        self.assertTrue(
-            inplace_edge_ok(
-                **{
-                    **self._base_kwargs(),
-                    "parent_size_per_core": 999,
-                    "child_core_div_mismatch": True,
-                    "division_invariant": True,
-                }
-            )
-        )
+    def test_the_division_invariant_preconditions_gate_the_edge(self):
+        # The per-core size match and core-division check depend on the division the
+        # solve chooses, so the solve makes them; the division-invariant
+        # preconditions still gate.
+        self.assertTrue(inplace_edge_ok(**self._base_kwargs()))
         for overrides in (
             {"child_pointwise_inputs": []},
             {"parent_device_layout": ("other",)},
@@ -1956,13 +1941,7 @@ class TestInplaceEdgeGate(unittest.TestCase):
         ):
             with self.subTest(str(overrides)):
                 self.assertFalse(
-                    inplace_edge_ok(
-                        **{
-                            **self._base_kwargs(),
-                            **overrides,
-                            "division_invariant": True,
-                        }
-                    )
+                    inplace_edge_ok(**{**self._base_kwargs(), **overrides})
                 )
 
     def test_counted_loop_overrides_block_handoff(self):
@@ -2150,7 +2129,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
         """The division-invariant in-place candidates route through
-        ``inplace_edge_ok(division_invariant=True)``, so every in-place parent they
+        ``inplace_edge_ok``, so every in-place parent they
         returns is a pointwise-eligible read of the child's op -- the per-input
         check the loop previously omitted (#3212 follow-up).
 
