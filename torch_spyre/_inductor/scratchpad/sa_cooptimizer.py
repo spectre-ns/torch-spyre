@@ -1149,7 +1149,7 @@ def _compile_score(
             )
         elif kind == "division":
             # The division's identity, for table terms over candidates (the
-            # relayout price is one; see RelayoutCopyBuffer.cost_term): the menu
+            # relayout price is one; see sog.cost.relayout_charge): the menu
             # position naming the choice, which a generated config finds by its
             # key. One the menu does not carry binds outside every table, which
             # reads as unpriced (RelayoutCharge).

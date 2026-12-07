@@ -161,7 +161,7 @@ def _fused_layout_group_ops(
       the search axis while the reduction keeps it whole drops the second search
       stick's kept values (silently wrong, ~2-3% of a 6x17x4x128 dim-3
       keep_by_index). Its own unsafe splits are separately blocked by
-      ``keep_by_index_search_adjacent_blocked_vars``.
+      ``sog.rules._keep_by_index_adjacent_unsplit``.
     * ``batchmatmulfp8`` fuses the fp8 quantize of its operands and the
       dequant/bias of its output into one SDSC bundle; leaving the matmul
       single-core-in-LX (``{}``) while its operands split aborts DeepTools L3
@@ -520,7 +520,7 @@ class DivisionMenus:
         constrain it. Pointwise / Reduction ops get the enumerated candidates;
         every other op falls back to its committed symbol-keyed division. No
         op-kind pre-filter -- residency is
-        gated per buffer (``_residency_by_buf``) and by the solver, so ineligible
+        gated per buffer (``buffer_residency_reason``) and by the solver, so ineligible
         ops still participate as producers/consumers in the match.
 
         Constant-offset writes, their storage aliases and their forward

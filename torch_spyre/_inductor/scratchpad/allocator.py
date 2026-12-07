@@ -684,7 +684,7 @@ def _solve(
     # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
     # Losing the expression costs the objective, not correctness -- but it costs it
     # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
-    # back to its lexicographic solve and `_build_score_fn` returns None, dropping
+    # back to its lexicographic solve and `_compile_score` returns None, dropping
     # the annealer to the memory-only objective. Nothing downstream reports that, so
     # log it here -- with the traceback, since the message alone ("cannot determine
     # truth value of Relational") names no op, bundle or term -- and honour
