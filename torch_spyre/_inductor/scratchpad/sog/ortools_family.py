@@ -85,14 +85,8 @@ gate thus becomes "slicing match, or a resident copy serving this edge". Under
 the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
-Buffers that carry no candidate divisions are placed on the division fixed
-upstream: the division-dependent pieces -- per-core sizing, the slicing-match
-gate, the merge division gate and the parallelism and balance objectives -- drop
-out, and the solve reduces to minimising HBM traffic under the 2D no-overlap with
-in-place reuse. That specialisation lives on the buffer wrappers
-(``_LifetimeBufferWithCpVars`` and its joint subclass
-``_CoreDivisionBufferWithCpVars``), so the methods below are written once against
-whichever wrapper ``OrToolsFamily._wrap`` chose.
+Every buffer carries at least one candidate division. The division-aware pieces
+of the model live on the buffer wrapper (``_CoreDivisionBufferWithCpVars``).
 
 Every constraint is posted under a rule (``OrToolsFamily.rule``), and the model's
 provenance says which. The buffers are read only through ``ortools_inputs``.
@@ -211,13 +205,13 @@ class _TilingGroups:
     joined: dict[str, "cp_model.IntVar"]
 
 
-def _chose_a_tiling(facts: BufferFacts, division: Optional[int]) -> bool:
-    return division is not None and not facts.core_divisions[division].tiling.is_untiled
+def _chose_a_tiling(facts: BufferFacts, division: int) -> bool:
+    return not facts.core_divisions[division].tiling.is_untiled
 
 
 def _op_readers(
     children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
-    tensors: dict[str, "_LifetimeBufferWithCpVars"],
+    tensors: dict[str, "_CoreDivisionBufferWithCpVars"],
     name: str,
 ) -> list[tuple[str, list[tuple[int, int]]]]:
     """``name``'s consumers that are operations. A relayout copy lists the
@@ -247,7 +241,7 @@ class _Slots:
         return 2 * end_time - 1
 
     @staticmethod
-    def horizon(tensors: dict[str, "_LifetimeBufferWithCpVars"]) -> int:
+    def horizon(tensors: dict[str, "_CoreDivisionBufferWithCpVars"]) -> int:
         """A slot no lifetime reaches: past the last buffer's end and one copy."""
         return max(_Slots.end_slot(sb.end_time) for sb in tensors.values()) + 2
 
@@ -288,7 +282,7 @@ class OrToolsModel:
     provenance: list[Provenance] = field(default_factory=list)
     pruned: list[Pruned] = field(default_factory=list)
     boxes: list[PlacementBox] = field(default_factory=list)
-    tensors: dict[str, "_LifetimeBufferWithCpVars"] = field(default_factory=dict)
+    tensors: dict[str, "_CoreDivisionBufferWithCpVars"] = field(default_factory=dict)
     children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]] = field(
         default_factory=dict
     )
@@ -336,18 +330,16 @@ class OrToolsModel:
 
 
 @dataclass
-class _LifetimeBufferWithCpVars:
+class _CoreDivisionBufferWithCpVars:
     """A buffer's facts bundled with the CP-SAT variables the solver creates for
     it, so one object flows through the solve instead of a facts list shadowed by a
-    parallel ``name -> {var}`` dict.
+    parallel ``name -> {var}`` dict: the vars for its chosen core division
+    (``division``), the per-core footprint that division implies (``eff_size``) and
+    its total core usage (``cores`` = ``cores_used``, including any reduction-axis
+    split).
 
-    This is the *placement-only* wrapper: the buffer's core division is already
-    fixed upstream, so its footprint is the constant ``size`` (which the 2D
-    no-overlap and capacity constraints accept wherever a var would go) and there
-    is no division to choose. Every division-aware hook below is therefore a no-op
-    or a fixed-size answer; :class:`_CoreDivisionBufferWithCpVars` overrides them
-    to add the joint core-division model. Keeping the hooks on the wrapper is what
-    lets the family's methods serve both kinds of buffer unchanged.
+    It supplies the division-aware pieces of the model: the slicing-match residency
+    gate, the division gate on an in-place merge, and the edge-counted spill cost.
 
     The buffer spans ``[start_time, end_time)``; the vars encode where
     (``offset``) and whether (``in_buffer``) it resides in LX. ``merge_vars`` maps
@@ -377,23 +369,14 @@ class _LifetimeBufferWithCpVars:
         self.offset: Optional["cp_model.IntVar"] = (
             None if self.packed else m.new_int_var(0, max(0, M - 1), f"off_{b.name}")
         )
-        # Fixed footprint -- no division to pick, so a constant stands in for
-        # the joint solver's eff_size var.
-        self.eff_size: object = b.size
-        # Nothing to parallelise without candidate divisions; the ladder skips
-        # the parallelism step when no buffer offers a core-usage term.
-        self.cores = None
         self.merge_vars = {
             parent: m.new_bool_var(f"merge_{parent}_{b.name}")
             for parent in b.in_place_parents
         }
-        self.core_cost = None
-        # Relayout state (populated only by the joint subclass; kept here so
-        # every solver method can iterate uniformly). Per parent this buffer
-        # could read through a relayout copy: the (served literal, copy wrapper)
-        # pairs minted in constrain_residency. A served literal means "this
-        # consumer reads the parent from that copy", which pins the division
-        # pair and requires the copy resident.
+        # Per parent this buffer could read through a relayout copy: the (served
+        # literal, copy wrapper) pairs minted in constrain_residency. A served
+        # literal means "this consumer reads the parent from that copy", which
+        # pins the division pair and requires the copy resident.
         self.relayout_reads: dict[str, list[tuple[Any, Any]]] = {}
         # The (start, end) in slots the placement model gave this buffer's box,
         # set by ``_add_no_overlap_2d``.
@@ -431,14 +414,7 @@ class _LifetimeBufferWithCpVars:
         # ``_add_lifetime_ends`` when a tiled op reads it: a clone hoisted to
         # the nest entry is written before the nest's first op.
         self.start: Optional[cp_model.IntVar] = None
-
-    # -- producer/consumer edges (joint model only; none when division-fixed) --
-    @property
-    def parents(self) -> list[str]:
-        return []
-
-    def match_pairs(self, parent: str) -> list[tuple[int, int]]:
-        return []
+        self._add_division_vars()
 
     # ------------------------------ residency ------------------------------
     def spill_cost(self) -> int:
@@ -465,44 +441,7 @@ class _LifetimeBufferWithCpVars:
         reads_served = b.read_count - (1 if b.first_use_is_read else 0)
         return (reads_served + (1 if is_intermediate else 0)) * b.size
 
-    def constrain_residency(self, kids, bufs, copies) -> None:
-        """Placement-only: any buffer may reside, so there is no slicing gate."""
-
-    def constrain_merge(self, parent: "_LifetimeBufferWithCpVars", edge) -> None:
-        """Extra conditions on an active in-place merge. None when the division
-        is fixed: ``_check_in_place_relationships`` already checks the child
-        fits in the parent's slot."""
-
-    # ------------------------------- extract -------------------------------
-    def footprint(self, solver: "cp_model.CpSolver") -> int:
-        return self.facts.size
-
-    def chosen_division(self, solver: "cp_model.CpSolver") -> Optional[int]:
-        """The index of the chosen division (``None`` when the division is fixed
-        upstream)."""
-        return None
-
-    def decision_variables(self) -> list:
-        """The CP-SAT variables that define this buffer's plan. The LX offset is
-        left out: no objective prices an address, so every legal shift of a
-        resident buffer would read as a tie."""
-        served = [lit for reads in self.relayout_reads.values() for lit, _ in reads]
-        return [self.in_buffer, *self.merge_vars.values(), *served]
-
-
-@dataclass
-class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
-    """The joint-model wrapper: a buffer's facts plus the vars for its chosen
-    core division (``division``), the per-core footprint that division implies
-    (``eff_size``) and its total core usage (``cores`` = ``cores_used``, including
-    any reduction-axis split).
-
-    On top of the base placement vars it supplies the division-aware pieces of
-    the model: the slicing-match residency gate, the division gate on an
-    in-place merge, and the edge-counted spill cost."""
-
-    def __post_init__(self):
-        super().__post_init__()
+    def _add_division_vars(self) -> None:
         b = self.facts
         enc = self.encoding
         m = enc.model
@@ -718,11 +657,15 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
     def footprint(self, solver: "cp_model.CpSolver") -> int:
         return self.facts.per_core[solver.Value(self.division)]
 
-    def chosen_division(self, solver: "cp_model.CpSolver") -> Optional[int]:
+    def chosen_division(self, solver: "cp_model.CpSolver") -> int:
         return solver.Value(self.division)
 
     def decision_variables(self) -> list:
-        return [*super().decision_variables(), self.division]
+        """The CP-SAT variables that define this buffer's plan. The LX offset is
+        left out: no objective prices an address, so every legal shift of a
+        resident buffer would read as a tie."""
+        served = [lit for reads in self.relayout_reads.values() for lit, _ in reads]
+        return [self.in_buffer, *self.merge_vars.values(), *served, self.division]
 
 
 class OrToolsFamily:
@@ -850,12 +793,7 @@ class OrToolsFamily:
         )
         packed = self.placement == "pack"
         for f in facts:
-            wrapper_cls = (
-                _CoreDivisionBufferWithCpVars
-                if f.core_divisions
-                else _LifetimeBufferWithCpVars
-            )
-            enc.tensors[f.name] = wrapper_cls(
+            enc.tensors[f.name] = _CoreDivisionBufferWithCpVars(
                 facts=f,
                 encoding=enc,
                 capacity_units=self.capacity_units,
@@ -866,8 +804,7 @@ class OrToolsFamily:
                     name=f.name,
                     start=f.start_time,
                     end=f.end_time,
-                    footprint=(max(f.per_core) if f.per_core else f.size)
-                    * self.alignment,
+                    footprint=max(f.per_core) * self.alignment,
                     entry=entries.get(f.name),
                 )
             )
@@ -896,8 +833,6 @@ class OrToolsFamily:
         for t in enc.tensors.values():
             f = t.facts
             self.symbol(f.sym_is_lx.name, t.in_buffer)
-            if not isinstance(t, _CoreDivisionBufferWithCpVars):
-                continue
             assert f.sym_division is not None
             # The division index itself, and the wrapper behind it for the
             # KroneckerDelta lowering (a table over candidates, e.g. the
@@ -981,7 +916,7 @@ class OrToolsFamily:
         model = enc.model
         tensors = enc.tensors
         UNTILED_ID = 0
-        divided = {name: sb for name, sb in tensors.items() if sb.facts.core_divisions}
+        divided = tensors
         # Tiled nests take ids from 1; 0 is the untiled nest.
         nest_ids: dict[tuple[int, ...], int] = {}
         for sb in divided.values():
@@ -1019,8 +954,7 @@ class OrToolsFamily:
             unshareable = sb.facts.boundary == BufferType.Output
             seg = groups.segment.get(name)
             for child, pairs in _op_readers(enc.children_of, tensors, name):
-                # A consumer with no divisions of its own (placement-only), or
-                # one an untileable op separates from this buffer, can never
+                # A consumer an untileable op separates from this buffer can never
                 # share its nest, so reading it is always a cut.
                 if seg is None or groups.segment.get(child) != seg:
                     unshareable = True
@@ -1081,7 +1015,7 @@ class OrToolsFamily:
 
     @staticmethod
     def _add_partial_reduction_cut_guard(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+        model: "cp_model.CpModel", sb: _CoreDivisionBufferWithCpVars
     ) -> None:
         """A cut tile resides only under a division with no reduction split.
 
@@ -1105,7 +1039,7 @@ class OrToolsFamily:
     @staticmethod
     def _add_nest_ends(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
+        divided: dict[str, _CoreDivisionBufferWithCpVars],
         groups: _TilingGroups,
         cuts: dict[str, "cp_model.IntVar"],
     ) -> None:
@@ -1118,7 +1052,7 @@ class OrToolsFamily:
         for run in groups.runs:
             last_time = divided[run[-1]].facts.uses[0]
             horizon = _Slots.write_slot(last_time) + 2
-            following: Optional[_LifetimeBufferWithCpVars] = None
+            following: Optional[_CoreDivisionBufferWithCpVars] = None
             for name in reversed(run):
                 sb = divided[name]
                 own = _Slots.write_slot(sb.facts.uses[0]) + 1
@@ -1138,7 +1072,7 @@ class OrToolsFamily:
     @staticmethod
     def _add_nest_starts(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
+        divided: dict[str, _CoreDivisionBufferWithCpVars],
         groups: _TilingGroups,
     ) -> None:
         """Set ``nest_start`` on every tileable op: the write slot of the first
@@ -1146,7 +1080,7 @@ class OrToolsFamily:
         predecessor's start exactly when the two are joined."""
         for run in groups.runs:
             first = _Slots.write_slot(divided[run[0]].facts.uses[0])
-            previous: Optional[_LifetimeBufferWithCpVars] = None
+            previous: Optional[_CoreDivisionBufferWithCpVars] = None
             for name in run:
                 sb = divided[name]
                 own = _Slots.write_slot(sb.facts.uses[0])
@@ -1166,7 +1100,7 @@ class OrToolsFamily:
     @staticmethod
     def _add_tiling_groups(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
+        divided: dict[str, _CoreDivisionBufferWithCpVars],
         tiled: dict[str, "cp_model.IntVar"],
     ) -> _TilingGroups:
         """The loop group each tileable op lands in, as solver variables.
@@ -1379,7 +1313,7 @@ class OrToolsFamily:
 
     @staticmethod
     def _relayout_copies(
-        bufs: dict[str, _LifetimeBufferWithCpVars],
+        bufs: dict[str, _CoreDivisionBufferWithCpVars],
     ) -> dict[tuple[str, int], _CoreDivisionBufferWithCpVars]:
         """group key -> wrapper of the group's ``RelayoutCopyBuffer`` (whose
         ``serves`` tally the residency gate fills with the served literals of
@@ -1387,7 +1321,6 @@ class OrToolsFamily:
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars] = {}
         for w in bufs.values():
             if w.facts.is_relayout_copy:
-                assert isinstance(w, _CoreDivisionBufferWithCpVars)
                 copies[w.facts.group_key] = w
         return copies
 
@@ -1400,15 +1333,13 @@ class OrToolsFamily:
         price already discourages it, this makes it infeasible). The consumer
         side -- reading the copy pins the division pair and requires the copy
         resident -- lives in ``constrain_residency``. A copy whose source is not
-        in this solve, or has no division to choose, can never fire."""
+        in this solve can never fire."""
         model = enc.model
         bufs = enc.tensors
         for copy_w in enc.copies.values():
             source = bufs.get(copy_w.facts.relayout_parent)
             with enc.rule(copy_w.name, _STEPS_READ_THEIR_INPUT):
-                if source is None or not isinstance(
-                    source, _CoreDivisionBufferWithCpVars
-                ):
+                if source is None:
                     model.add(copy_w.in_buffer == 0)
                     enc.prune(copy_w.name, _STEPS_READ_THEIR_INPUT, "residency", 1, 2)
                     continue
@@ -1564,12 +1495,11 @@ class OrToolsFamily:
                 model.add_no_overlap_2d(x_intervals, y_intervals)
 
     def _get_children(
-        self, bufs: dict[str, _LifetimeBufferWithCpVars]
+        self, bufs: dict[str, _CoreDivisionBufferWithCpVars]
     ) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
         """parent name -> list of (child name, match_pairs), where ``match_pairs``
         is the child's ``cd_parent_matches[parent]`` (empty when the edge has no
-        compatible division). The child's ``parents`` define the edges; a
-        placement-only buffer declares none, so the map is empty there."""
+        compatible division). The child's ``parents`` define the edges."""
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]] = {}
         for sb in bufs.values():
             for parent in sb.parents:
@@ -1580,10 +1510,9 @@ class OrToolsFamily:
 
     def _add_core_division(self, enc: OrToolsModel) -> None:
         """Pin out every buffer barred non-resident (decided declaratively by
-        ``prepare_buffers``) and install the per-buffer residency gate. In the
-        joint model that gate is the slicing match, driven entirely by the
-        precomputed ``cd_parent_matches`` pairs; placement-only buffers have no
-        gate.
+        ``prepare_buffers``) and install the per-buffer residency gate: the
+        slicing match, driven entirely by the precomputed ``cd_parent_matches``
+        pairs.
 
         A buffer with an ``untiled_bar`` resides only tiled; one the model
         cannot tile (no ``nest_end``) stays out."""
@@ -1752,11 +1681,7 @@ class OrToolsFamily:
         # the LNS workers on a priced model can run out of memory. The copy-count
         # threshold remains as an opt-in escape hatch (off by default).
         free_copies = sum(
-            isinstance(
-                tensors.get(copy_w.facts.relayout_parent),
-                _CoreDivisionBufferWithCpVars,
-            )
-            for copy_w in enc.copies.values()
+            copy_w.facts.relayout_parent in tensors for copy_w in enc.copies.values()
         )
         max_copies = config.lx_solver_relayout_presolve_max_copies
         if max_copies > 0 and free_copies > max_copies:
@@ -1849,9 +1774,8 @@ class OrToolsFamily:
                 # count) so no later stage can trade a spill for its own metric.
                 # Rounding avoids loss of precision as the objective is a
                 # sum/product of ints.
-                if cut_terms or any(sb.cores is not None for sb in tensors.values()):
-                    with enc.rule("objective", UNATTRIBUTED):
-                        model.add(sum(hbm_terms) <= round(solver.ObjectiveValue()))
+                with enc.rule("objective", UNATTRIBUTED):
+                    model.add(sum(hbm_terms) <= round(solver.ObjectiveValue()))
 
             # -- 2. cut count ---------------------------------------------------
             if cut_terms:
@@ -1866,53 +1790,40 @@ class OrToolsFamily:
                 )
 
             # -- 3. parallelism, then 4. division shape -------------------------
-            # Placement-only buffers have no division to choose and so contribute
-            # no term; with none at all there is nothing to rank, so we skip the
-            # re-solve and the extract below reads the assignment the last solve
-            # still holds.
-            core_terms = [sb.cores for sb in tensors.values() if sb.cores is not None]
-            # A core_cost term exists for exactly the same buffers as a core term
-            # (both are set only on division-carrying buffers), so stage 4 runs
-            # whenever stage 3 does.
-            core_cost_terms = [
-                sb.core_cost for sb in tensors.values() if sb.core_cost is not None
-            ]
-            if core_terms:
-                if cut_terms:
-                    with enc.rule("objective", UNATTRIBUTED):
-                        model.add(sum(cut_terms) <= cuts)
-                model.maximize(sum(core_terms))
-                if not solved("parallelism"):
-                    return no_plan(" (parallelism)")
-                occupancy = round(solver.ObjectiveValue())
-
-                # Shape balance: holding the parallelism optimum (the objective is
-                # integer, so the round is exact), break the remaining ties toward a
-                # balanced division by minimizing the summed squared split factors.
-                # The parallelism solution still satisfies this lock, so this only
-                # refines the choice among equally parallel divisions and can never
-                # spill a buffer or lower its core count.
+            core_terms = [sb.cores for sb in tensors.values()]
+            core_cost_terms = [sb.core_cost for sb in tensors.values()]
+            if cut_terms:
                 with enc.rule("objective", UNATTRIBUTED):
-                    model.add(sum(core_terms) >= occupancy)
-                model.minimize(sum(core_cost_terms))
-                if not solved("division shape"):
-                    return no_plan(" (division shape)")
+                    model.add(sum(cut_terms) <= cuts)
+            model.maximize(sum(core_terms))
+            if not solved("parallelism"):
+                return no_plan(" (parallelism)")
+            occupancy = round(solver.ObjectiveValue())
 
-                # -- 5. tile count ----------------------------------------------
-                # Nothing above ranks how finely an op is tiled, so tilings that
-                # differ only in count tie on every stage and the multi-worker
-                # portfolio picks one arbitrarily (the same graph drew 4, 8 and
-                # 64 run to run). Holding the division-shape optimum (integer,
-                # so the round is exact), take the fewest tiles. Tilings exist
-                # only on division-carrying buffers, so this runs only here.
-                if enc.tile_terms:
-                    with enc.rule("objective", UNATTRIBUTED):
-                        model.add(
-                            sum(core_cost_terms) <= round(solver.ObjectiveValue())
-                        )
-                    model.minimize(sum(enc.tile_terms))
-                    if not solved("tile count"):
-                        return no_plan(" (tile count)")
+            # Shape balance: holding the parallelism optimum (the objective is
+            # integer, so the round is exact), break the remaining ties toward a
+            # balanced division by minimizing the summed squared split factors.
+            # The parallelism solution still satisfies this lock, so this only
+            # refines the choice among equally parallel divisions and can never
+            # spill a buffer or lower its core count.
+            with enc.rule("objective", UNATTRIBUTED):
+                model.add(sum(core_terms) >= occupancy)
+            model.minimize(sum(core_cost_terms))
+            if not solved("division shape"):
+                return no_plan(" (division shape)")
+
+            # -- 5. tile count ----------------------------------------------
+            # Nothing above ranks how finely an op is tiled, so tilings that
+            # differ only in count tie on every stage and the multi-worker
+            # portfolio picks one arbitrarily (the same graph drew 4, 8 and
+            # 64 run to run). Holding the division-shape optimum (integer,
+            # so the round is exact), take the fewest tiles.
+            if enc.tile_terms:
+                with enc.rule("objective", UNATTRIBUTED):
+                    model.add(sum(core_cost_terms) <= round(solver.ObjectiveValue()))
+                model.minimize(sum(enc.tile_terms))
+                if not solved("tile count"):
+                    return no_plan(" (tile count)")
 
         decisions, merged, overflow = self._extract(enc, solver)
 
@@ -1970,8 +1881,7 @@ class OrToolsFamily:
     ) -> tuple[dict[str, NodeDecision], tuple[tuple[str, str], ...], int]:
         """Read the solution back as one decision per buffer, in bytes.
 
-        Every buffer gets its chosen division (none for a placement-only
-        buffer, whose division was fixed upstream) and, when resident, its LX
+        Every buffer gets its chosen division and, when resident, its LX
         address. A spilled buffer gets ``address = None``. When ``bottom_justify``
         is set, each in-place-merged placement unit is slid down to the lowest
         free address (preserving merges); if that squeeze cannot keep every unit
@@ -2060,14 +1970,14 @@ class OrToolsFamily:
             reason = enc.forced.get(name)
             if reason is None and not _chose_a_tiling(f, division):
                 reason = f.untiled_bar
-            chosen = f.core_divisions[division] if division is not None else None
+            chosen = f.core_divisions[division]
             decisions[name] = NodeDecision(
                 name=name,
                 address=address,
                 footprint=None if address is None else footprint[name] * alignment,
                 division=division,
-                splits=None if chosen is None else dict(chosen.splits),
-                tiling=None if chosen is None else chosen.tiling,
+                splits=dict(chosen.splits),
+                tiling=chosen.tiling,
                 view=f.view,
                 start_time=f.start_time,
                 end_time=f.end_time,

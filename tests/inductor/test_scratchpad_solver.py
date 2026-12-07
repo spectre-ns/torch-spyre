@@ -1328,11 +1328,11 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
         # every buffer must carry at least one enumerated core division (the real
         # allocator always supplies at least the whole-buffer division), so an
         # undivided buffer is a usage error caught up front.
-        plain = [
-            CoreDivisionBuffer("x", 60, [0, 1]),
-            CoreDivisionBuffer("y", 60, [1, 2]),
-        ]
         with self.assertRaises(AssertionError):
+            plain = [
+                CoreDivisionBuffer("x", 60, [0, 1]),
+                CoreDivisionBuffer("y", 60, [1, 2]),
+            ]
             self.solver_class(
                 plain, size=120, alignment=1
             ).plan_layout_and_core_divisions()
@@ -1954,7 +1954,11 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     def test_an_untiled_bar_is_absolute_for_a_solver_without_tilings(self):
         buf = CoreDivisionBuffer(
-            "out", 128, [0], untiled_bar="no consumer reads it from LX"
+            "out",
+            128,
+            [0],
+            core_divisions=_whole(),
+            untiled_bar="no consumer reads it from LX",
         )
         solver = FirstFitLayoutSolver([buf], size=1 << 20)
         self.assertEqual(solver.excluded(buf), "no consumer reads it from LX")
@@ -2788,73 +2792,51 @@ class TestSympyExprToCpSatPrinter(TestCase):
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
-class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
-    """CP-SAT driven through ``plan_layout`` on plain ``LifetimeBoundBuffer``s.
-
-    This is the placement-only contract: the core division is already fixed
-    upstream, so the footprint is just ``size`` and the division-dependent parts
-    of the model drop out. Unlike the joint path there is no *slicing* gate --
-    a buffer needs no consumer edge to reside -- so the base suite's buffers
-    need no synthetic sink; the allocator's ``residency_reason`` bars still
-    apply on both paths. ``make_buffer`` is inherited from
-    :class:`BaseLayoutSolverTests`, so every shared test below runs against
-    plain buffers; only ``check_result`` is relaxed, because CP-SAT returns a
-    valid packing rather than the gap heuristics' exact addresses.
+class TestCpSatSingleDivision(TestCase):
+    """CP-SAT on buffers that each carry one whole-buffer division, through the
+    joint harness (``JointDivisionSolverTests.make_buffer`` and ``solve``, whose
+    synthetic sink reads every buffer). The shared base suite runs on the same
+    buffers in :class:`TestCpSatJointDivision`; these are the cases the solver
+    decides alone: a buffer with no reader may reside, capacity and the
+    allocator's bars spill a buffer, and in-place reuse fires with one division.
     """
 
     solver_class = OrToolsFamilySolver
-
-    def solve(self, buffers, size=LARGE_SIZE, alignment=1):
-        if not buffers:
-            return []
-        if size // alignment < 1:
-            # Below one alignment unit the unit-scaled capacity rounds to zero
-            # and the solver cannot represent any placement.
-            return buffers
-        self.last_solver = self.solver_class(buffers, size, alignment)
-        result = self.last_solver.plan_layout()
-        _assert_legal_layout(self, result, size, alignment)
-        return result
-
-    def check_result(self, result, expected_addresses, size, alignment):
-        _assert_legal_packing(self, result, expected_addresses, size, alignment)
+    make_buffer = JointDivisionSolverTests.make_buffer
+    solve = JointDivisionSolverTests.solve
 
     def test_consumerless_buffer_still_resides(self):
-        # The joint path force-spills a buffer no one reads from LX (the slicing
-        # gate needs a consumer to match against). Placement-only has no such
-        # gate, so the same buffer resides. This is the behavioural difference
-        # between the two entry points.
-        solver = self.solver_class([LifetimeBoundBuffer("solo", 40, [0, 1])], 256, 1)
-        (buf,) = solver.plan_layout()
+        # The slicing gate is per consumer edge, so a buffer no one reads has none
+        # and may reside; the allocator bars such a buffer up front ("no consumer
+        # reads it from LX").
+        solo = self.make_buffer("solo", 40, [0, 1])
+        (buf,) = self.solver_class([solo], 256, 1).plan_layout_and_core_divisions()
         self.assertIsNotNone(buf.address)
         self.assertIsNone(buf.spill_reason)
 
     def test_spilled_buffer_records_reason(self):
         # A buffer larger than capacity is pinned out up front and carries the
         # capacity cause; the one that fits resides with no reason.
-        small = LifetimeBoundBuffer("small", 40, [0, 1])
-        huge = LifetimeBoundBuffer("huge", 4000, [0, 1])
-        solver = self.solver_class([small, huge], 256, 1)
-        result = {b.name: b for b in solver.plan_layout()}
+        small = self.make_buffer("small", 40, [0, 1])
+        huge = self.make_buffer("huge", 4000, [0, 1])
+        result = {b.name: b for b in self.solve([small, huge], size=256)}
         self.assertIsNone(result["huge"].address)
         self.assertIn("capacity", result["huge"].spill_reason)
         self.assertIsNotNone(result["small"].address)
         self.assertIsNone(result["small"].spill_reason)
 
     def test_allocator_residency_reason_is_honoured(self):
-        # The allocator's hard bars (e.g. the restickify cross-frame barrier)
-        # ride on the buffer itself, so the placement-only path force-spills the
-        # buffer up front and surfaces the allocator's reason verbatim -- the
-        # same treatment the joint path gives it.
-        barred = LifetimeBoundBuffer(
+        # The allocator's hard bars ride on the buffer itself, so the solve
+        # force-spills the buffer up front and surfaces the allocator's reason
+        # verbatim.
+        barred = self.make_buffer(
             "barred",
             40,
             [0, 1],
             residency_reason="read by restickify (cross-frame barrier)",
         )
-        free = LifetimeBoundBuffer("free", 40, [0, 1])
-        solver = self.solver_class([barred, free], 256, 1)
-        result = {b.name: b for b in solver.plan_layout()}
+        free = self.make_buffer("free", 40, [0, 1])
+        result = {b.name: b for b in self.solve([barred, free], size=256)}
         self.assertIsNone(result["barred"].address)
         self.assertEqual(
             result["barred"].spill_reason, "read by restickify (cross-frame barrier)"
@@ -2863,21 +2845,20 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
 
     def test_inplace_child_shares_parent_address(self):
         # In-place reuse is a placement-model feature (the merge relaxation of
-        # no-overlap), not a division feature, so it must still fire when there
-        # is no division to choose. Capacity fits only one of the two.
-        parent = LifetimeBoundBuffer("parent", 100, [0, 1])
-        child = LifetimeBoundBuffer("child", 100, [1, 2], in_place_parents=["parent"])
+        # no-overlap), so it fires with one division to choose. Capacity fits
+        # only one of the two.
+        parent = self.make_buffer("parent", 100, [0, 1])
+        child = self.make_buffer("child", 100, [1, 2], in_place_parents=["parent"])
         result = {b.name: b for b in self.solve([parent, child], size=150)}
         self.assertIsNotNone(result["parent"].address)
         self.assertEqual(result["parent"].address, result["child"].address)
 
-    def test_core_division_buffer_without_divisions_is_placement_only(self):
-        # ``_wrap`` dispatches on *having candidate divisions*, not on the class:
-        # a CoreDivisionBuffer with an empty candidate list has nothing to
-        # choose, so plan_layout treats it as placement-only instead of
-        # tripping the joint path's enumeration assert.
-        (buf,) = self.solve([CoreDivisionBuffer("x", 40, [0, 1])], size=256)
-        self.assertIsNotNone(buf.address)
+    def test_a_core_division_buffer_needs_a_division(self):
+        # Every CoreDivisionBuffer carries at least one division: the allocator
+        # always supplies the whole-buffer one, so an empty list is refused at
+        # construction.
+        with self.assertRaises(AssertionError):
+            CoreDivisionBuffer("x", 40, [0, 1])
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")

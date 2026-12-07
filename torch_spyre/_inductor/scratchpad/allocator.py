@@ -783,7 +783,7 @@ def _solve(
 def _plan_jointly(solver: BufferedFamily, cost_expr: Any) -> Sequence[Any]:
     """Choose each buffer's division and LX placement together."""
     solver.solution = plan_buffers(
-        solver.family, solver.graph, solver.buffers, cost_expr, joint=True
+        solver.family, solver.graph, solver.buffers, cost_expr
     )
     return solver.buffers
 

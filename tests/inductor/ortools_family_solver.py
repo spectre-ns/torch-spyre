@@ -57,7 +57,7 @@ class OrToolsFamilySolver:
         # What the last solve cost and returned; empty until a solve.
         self.last_solve_stats: dict = {}
 
-    def _plan(self, cost_expr: Optional[sympy.Expr], joint: bool) -> list:
+    def _plan(self, cost_expr: Optional[sympy.Expr]) -> list:
         settings = replace(
             SolveSettings.from_config(), time_limit_seconds=self._time_limit_seconds
         )
@@ -67,15 +67,11 @@ class OrToolsFamilySolver:
             self.buffers,
             cost_expr,
             settings,
-            joint=joint,
         )
         self.last_solve_stats = solution.stats
         return list(self.buffers)
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
-        return self._plan(None, joint=False)
-
     def plan_layout_and_core_divisions(
         self, cost_expr: sympy.Expr | None = None
     ) -> list[CoreDivisionBuffer]:
-        return self._plan(cost_expr, joint=True)  # type: ignore[return-value]
+        return self._plan(cost_expr)  # type: ignore[return-value]

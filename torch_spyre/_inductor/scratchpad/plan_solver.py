@@ -154,7 +154,7 @@ class LifetimeBoundBuffer:
         This counts the buffer's reads, not the reads residency would save: an
         input's first read is the clone-in that pinning cannot avoid, so a cost
         model has to discount it separately (see
-        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
+        :meth:`_CoreDivisionBufferWithCpVars.spill_cost`).  The ``max`` only guards
         the transient empty-``uses`` state described in :meth:`__post_init__`.
         """
         return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
@@ -300,6 +300,10 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
     boundary: BufferType = BufferType.Intermediate
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        assert self.core_divisions, f"buffer {self.name} holds no core division"
+
     def per_core_size(self, division: int) -> int:
         """Bytes per core after output partitioning and output tiling.
 
@@ -310,11 +314,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 
     @property
     def min_footprint(self) -> int:
-        """Smallest :meth:`per_core_size` any candidate division allows. With no
-        candidates there is nothing to divide by, so it falls back to ``size``
-        (the placement-only case ``_wrap`` also dispatches on)."""
-        if not self.core_divisions:
-            return self.size
+        """Smallest :meth:`per_core_size` any candidate division allows."""
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
 
     @property
