@@ -81,6 +81,7 @@ class BufferFacts:
 
 def buffer_facts(buffer: LifetimeBoundBuffer, alignment: int) -> BufferFacts:
     """The facts the model reads about ``buffer``, scaled into alignment units."""
+    assert isinstance(buffer, CoreDivisionBuffer)
     units = ceil_div(buffer.size, alignment)
     scaled = replace(buffer, size=units)
     common: dict[str, Any] = dict(
@@ -97,9 +98,6 @@ def buffer_facts(buffer: LifetimeBoundBuffer, alignment: int) -> BufferFacts:
         view=buffer.lx_view,
         sym_is_lx=buffer.sym_is_lx,
     )
-    if not (isinstance(buffer, CoreDivisionBuffer) and buffer.core_divisions):
-        return BufferFacts(**common)
-    assert isinstance(scaled, CoreDivisionBuffer)
     common.update(
         core_divisions=tuple(buffer.core_divisions),
         per_core=tuple(
@@ -175,15 +173,12 @@ def plan_buffers(
     buffers: Sequence[LifetimeBoundBuffer],
     cost_expr: sympy.Expr | None = None,
     settings: SolveSettings | None = None,
-    *,
-    joint: bool = True,
 ) -> Solution:
     """Encode ``buffers`` with ``family``, solve, and write the decisions onto the
-    buffers. A joint plan needs every buffer to carry a menu of divisions."""
-    if joint:
-        assert all(len(getattr(b, "core_divisions", ())) != 0 for b in buffers), (
-            "All buffers must have at least 1 valid core division"
-        )
+    buffers. A plan needs every buffer to carry a menu of divisions."""
+    assert all(len(getattr(b, "core_divisions", ())) != 0 for b in buffers), (
+        "All buffers must have at least 1 valid core division"
+    )
     encoding = family.encode(graph, buffers, cost_expr)
     solution = family.solve(encoding, settings or SolveSettings.from_config())
     if not solution.has_plan:

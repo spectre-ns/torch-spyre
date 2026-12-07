@@ -57,7 +57,6 @@ class SAFamilySolver(SAFamily):
             self._bufs,
             cost_expr,
             SolveSettings(),
-            joint=True,
         )
         self.last_solve_stats = self.solution.stats
         return list(self._bufs)

@@ -35,6 +35,7 @@ from unittest import TestCase
 
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
+    CoreDivision,
     CoreDivisionBuffer,
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
@@ -197,7 +198,7 @@ class CaptureAssumptionsTest(TestCase):
         ``read_count`` itself: ``read_count`` counts every read, and for a graph
         input the first one is the clone-in that pinning cannot avoid. Both
         engines discount it -- ``SACoOptimizer.spill_cost`` and
-        ``_LifetimeBufferWithCpVars.spill_cost`` -- so the equivalence this test
+        ``_CoreDivisionBufferWithCpVars.spill_cost`` -- so the equivalence this test
         protects is against the discounted count.
         """
         for tag, g in _all_captures():
@@ -279,6 +280,7 @@ class SpillCostTest(TestCase):
             uses=list(uses),
             first_use_is_read=False,
             boundary=boundary,
+            core_divisions=[CoreDivision()],
         )
 
     def test_intermediate_pays_the_producer_write(self):
@@ -294,7 +296,7 @@ class SpillCostTest(TestCase):
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
         from torch_spyre._inductor.scratchpad.sog.ortools_family import (
-            _LifetimeBufferWithCpVars,
+            _CoreDivisionBufferWithCpVars,
         )
         from torch_spyre._inductor.scratchpad.sog.ortools_inputs import buffer_facts
 
@@ -302,7 +304,7 @@ class SpillCostTest(TestCase):
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
                 b = self._buf(2048, uses, boundary)
                 mine = SAFamily._spill_cost(b)
-                theirs = _LifetimeBufferWithCpVars.spill_cost(
+                theirs = _CoreDivisionBufferWithCpVars.spill_cost(
                     type("_S", (), {"facts": buffer_facts(b, 1)})()
                 )
                 self.assertEqual(mine, theirs, f"{boundary} uses={uses}")
