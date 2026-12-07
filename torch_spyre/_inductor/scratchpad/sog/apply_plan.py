@@ -113,11 +113,7 @@ def apply_plan(
     ``RuleViolation``."""
     with timing_recorder.stage("stage:Scratchpad:apply_plan"):
         _assert_same_ops(graph, lowering)
-        drain_plans = validated_drain_plans(
-            lowering,
-            division_is_fixed=graph.division_is_fixed,
-            program=LoopProgram(lowering),
-        )
+        drain_plans = validated_drain_plans(lowering, program=LoopProgram(lowering))
         editor = GraphEditor(lowering)
         _write_sticks(graph, lowering)
         _insert_restickify_steps(graph, lowering, editor)
@@ -129,8 +125,7 @@ def apply_plan(
             violations = check_decisions(graph, hardware)
         if violations:
             raise RuleViolation(violations)
-        if not graph.division_is_fixed:
-            stage_collective_outputs(graph, lowering, hardware)
+        stage_collective_outputs(graph, lowering, hardware)
         write_offsets_and_clones(graph, lowering, editor, drain_plans)
         materialize_lx_relayouts(lowering, _relayout_plans(graph))
 
@@ -261,10 +256,10 @@ def _insert_restickify_steps(
                 continue
             assert edge is not None and edge.src.node is not None
             consumer = ops[node.name]
-            if graph.division_is_fixed or not isinstance(consumer, ComputedBuffer):
+            if not isinstance(consumer, ComputedBuffer):
                 raise Unsupported(
-                    f"{node.name}: a restickify the solve placed needs a work "
-                    "division the solve chooses, on a compute op"
+                    f"{node.name}: a restickify the solve placed needs a compute op "
+                    "to read it"
                 )
             if any(step.pinned for step in edge.steps):
                 raise Unsupported(
@@ -469,10 +464,9 @@ def _division_commits(
     deferred: set[str],
     copy_sources: Mapping[str, str],
 ) -> list[tuple[Operation, dict[sympy.Symbol, int], str]]:
-    """The divisions to write: each op the solve divided (unless the allocator keeps
-    the committed division), and each cut copy, which takes its source's division
-    over the output. Each comes with a
-    description of the division it restates, for an error."""
+    """The divisions to write: each op the solve divided, and each cut copy, which
+    takes its source's division over the output. Each comes with a description of
+    the division it restates, for an error."""
     work_splits = {
         entry.name: entry.work_split
         for entry in graph.order
@@ -499,11 +493,11 @@ def _division_commits(
             origin, work_split = ops[source], work_splits[source]
             wanted = _splits(work_split, output_only=True)
             label = _division_label(work_split)
-        elif name in work_splits and not graph.division_is_fixed:
+        elif name in work_splits:
             origin, work_split = op, work_splits[name]
             wanted = _splits(work_split)
             label = _division_label(work_split)
-        elif name in divisions and not graph.division_is_fixed:
+        elif name in divisions:
             origin, wanted = op, divisions[name]
             label = (
                 ",".join(f"s{sym}/{f}" for sym, f in wanted.items() if f > 1) or "whole"
@@ -541,8 +535,7 @@ def _commit_divisions(
     copy_sources: Mapping[str, str],
 ) -> None:
     """Commit each division the solve decided, in the default core order, then divide
-    what the solve left to the work-division passes. An allocator that keeps the
-    division committed before the solve commits none."""
+    what the solve left to the work-division passes."""
     deferred = deferred_work_division(lowering)
     commits = _division_commits(graph, _ops_by_name(lowering), deferred, copy_sources)
     for op, op_splits, described in commits:
@@ -567,8 +560,6 @@ def _write_views(
 ) -> None:
     """Give each resident node and step the view LX holds it under, where the solve
     left none. A relayout source keeps the view its copy was priced from."""
-    if graph.division_is_fixed:
-        return
     open_entries = [
         entry for entry in graph.order if entry.resident and entry.view is None
     ]

@@ -69,20 +69,20 @@ def graph_of(*buffers: tuple[str, BufferFacts], operation_count: int = 0):
 
 
 def op(tick: int, **facts) -> BufferFacts:
-    return BufferFacts(tick=tick, uses=(tick, tick + 1), size_per_core=64, **facts)
+    return BufferFacts(tick=tick, uses=(tick, tick + 1), **facts)
 
 
 def test_the_op_buffers_are_the_ops_in_program_order_without_the_inputs():
     graph = graph_of(
         ("b", op(0)),
         ("a", op(1)),
-        ("x", BufferFacts(uses=(0, 1), size_per_core=32)),
+        ("x", BufferFacts(uses=(0, 1))),
     )
     assert op_buffer_names(graph) == ["b", "a"]
 
 
 def test_a_buffer_with_no_tick_is_not_an_op_buffer():
-    graph = graph_of(("a", op(0)), ("unused", BufferFacts(size_per_core=32)))
+    graph = graph_of(("a", op(0)), ("unused", BufferFacts()))
     assert op_buffer_names(graph) == ["a"]
 
 

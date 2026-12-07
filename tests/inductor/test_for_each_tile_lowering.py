@@ -2798,7 +2798,6 @@ class TestDrainMaterialization(unittest.TestCase):
         with V.set_graph_handler(graph):
             return boundary_clones_module.validated_drain_plans(
                 graph,
-                division_is_fixed=False,
                 program=cls._program(graph) if program is None else program,
             )
 
@@ -3086,13 +3085,6 @@ class TestDrainMaterialization(unittest.TestCase):
                 boundary_clones_module, "clone_at_graph_boundaries", return_value=False
             ):
                 self.assertEqual(self._validate(graph), {})
-        with self.subTest("fixed division"):
-            self.assertEqual(
-                boundary_clones_module.validated_drain_plans(
-                    graph, division_is_fixed=True, program=self._program(graph)
-                ),
-                {},
-            )
         with self.subTest("extra in-loop reader of the storage"):
             victim = next(
                 op

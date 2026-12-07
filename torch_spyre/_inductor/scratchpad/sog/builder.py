@@ -109,12 +109,12 @@ def reads_overlapping_window(layout: FixedTiledLayout, dep: MemoryDep) -> bool:
 
 
 def committed_work_split(
-    op: Operation, axes: tuple[Axis, ...], deferred: set[str], division_is_fixed: bool
+    op: Operation, axes: tuple[Axis, ...], deferred: set[str], pinned: bool
 ) -> WorkSplit | None:
-    """The division the work-division pass committed for ``op``, pinned only where
-    the allocator keeps it (``division_is_fixed``); ``None`` where the solve decides
-    it, as for every op under co-optimization or while the op is deferred."""
-    if not division_is_fixed or op.get_name() in deferred:
+    """The division the work-division pass committed for ``op``, held only where the
+    solve keeps it (``pinned``); ``None`` where the solve decides it, as for every op
+    under co-optimization or while the op is deferred."""
+    if not pinned or op.get_name() in deferred:
         return None
     ownership = getattr(op, "iteration_space_ownership", None)
     slices = {} if ownership is None else ownership.work_slices
@@ -223,24 +223,21 @@ class Builder:
         self,
         lowering: GraphLowering,
         *,
-        division_is_fixed: bool = False,
         solve: SolveReadOptions | None = None,
         menus: DivisionMenus | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
         solve_sticks: bool = False,
     ) -> SpyreOptimizationGraph:
-        """``division_is_fixed`` is the allocator's: a drain is planned only when the
-        solve chooses the division. ``solve`` asks for what the solve reads of each
-        buffer, which depends on what the allocator collected before the build. With
-        ``menus``, every op also carries the divisions the solve chooses from; an op
-        in ``span_overflow_menus`` chooses among its menu's tilings only. With
-        ``solve_sticks`` the stick of every op the layout passes did not pin, and the
-        position of every step, is left to the solve."""
+        """``solve`` asks for what the solve reads of each buffer, which depends on
+        what the allocator collected before the build. With ``menus``, every op also
+        carries the divisions the solve chooses from; an op in ``span_overflow_menus``
+        chooses among its menu's tilings only. With ``solve_sticks`` the stick of
+        every op the layout passes did not pin, and the position of every step, is
+        left to the solve."""
         with V.set_graph_handler(lowering):
             return _Build(
                 self,
                 lowering,
-                division_is_fixed,
                 solve,
                 menus,
                 span_overflow_menus,
@@ -253,7 +250,6 @@ class _Build:
         self,
         builder: Builder,
         lowering: GraphLowering,
-        division_is_fixed: bool,
         solve: SolveReadOptions | None,
         menus: DivisionMenus | None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None,
@@ -266,15 +262,12 @@ class _Build:
         self.open_candidates: dict[str, dict[int | None, list[LayoutCandidate]]] = {}
         self.factory = builder.ops
         self.lowering = lowering
-        self.division_is_fixed = division_is_fixed
         self.solve = solve
         self.menus = menus
         self.span_overflow_menus = span_overflow_menus
         # Whether every op's division is held at the one work division committed.
-        self.divisions_pinned = division_is_fixed or (
-            menus is not None and menus.pin_all
-        )
-        self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
+        self.divisions_pinned = menus is not None and menus.pin_all
+        self.graph = SpyreOptimizationGraph()
         self.leaf_ops = list(all_ops(lowering.operations))
         self.program = LoopProgram(lowering)
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -299,17 +292,12 @@ class _Build:
                 self._add_node(op)
         self._connect_edges()
         self._set_port_facts()
-        drain_plans = validated_drain_plans(
-            self.lowering,
-            division_is_fixed=self.division_is_fixed,
-            program=self.program,
-        )
+        drain_plans = validated_drain_plans(self.lowering, program=self.program)
         self._set_deferred_writes(drain_plans)
         self._set_lifetimes()
         if self.solve is not None:
             self.graph.solve = read_solve_facts(
                 self.lowering,
-                division_is_fixed=self.division_is_fixed,
                 options=self.solve,
                 drain_plans=drain_plans,
             )

@@ -57,9 +57,7 @@ class BufferFacts:
     ``tick`` is the op's index in the program (``None`` for a graph input), ``uses``
     the ticks that access the buffer, ``size`` its device bytes in total (``-1``
     where it has none) and ``read_names`` what the op reads, in the order it reads
-    them, repeats kept. ``size_per_core`` and ``lx_view`` are read under the committed
-    work division, and are meaningful only when the graph was built with
-    ``division_is_fixed``. ``start_override`` and ``end_override``
+    them, repeats kept. ``start_override`` and ``end_override``
     widen the lifetime over a counted loop; ``drain_held`` holds it to the graph's
     exit. ``residency_reason`` is why the buffer may not reside in LX, and
     ``tiled_residency_reason`` the same when the solve may tile its op, which lifts
@@ -72,8 +70,6 @@ class BufferFacts:
     uses: tuple[int, ...] = ()
     read_names: tuple[str, ...] = ()
     size: int = -1
-    size_per_core: int = -1
-    lx_view: PerCoreView | None = None
     start_override: int | None = None
     end_override: int | None = None
     drain_held: bool = False
