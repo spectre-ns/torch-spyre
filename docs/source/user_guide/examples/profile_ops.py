@@ -890,8 +890,6 @@ def _relayout_workload():
     import torch_spyre._inductor.wsr.propagate_named_dims as pnd
     from torch._inductor.codecache import FxGraphCache
     from torch_spyre._inductor import config, spyre_hint
-    from torch_spyre._inductor.scratchpad.allocator import _planning_hardware
-    from torch_spyre._inductor.scratchpad.sog.family import family_for
 
     global _PREPARE
     if RL_MODE not in ("on", "off"):
@@ -900,15 +898,6 @@ def _relayout_workload():
         raise SystemExit(
             "relayout needs LX_PLANNING=1 and CO_OPTIMIZING_LX_PLANNING=1: only a "
             "co-optimizing plan offers its solver relayouts"
-        )
-    # Ask the family the compile will use, so a solver that does not decide
-    # relayouts stops here with its name rather than as a FAILED run per config.
-    if not family_for(
-        config.layout_solver, _planning_hardware()
-    ).decides_lx_relayouts():
-        raise SystemExit(
-            f"relayout needs a layout solver that decides LX relayouts; "
-            f"LAYOUT_SOLVER={config.layout_solver!r} does not (use cpsat)"
         )
     # Set from RL_MODE, not left to SPYRE_LX_SOLVER_RELAYOUT, so the mode the record
     # carries is the mode that was measured.

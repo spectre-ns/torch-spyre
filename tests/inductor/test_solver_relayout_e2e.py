@@ -42,7 +42,6 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.scratchpad.sog import apply_plan as apply_plan_mod
 from torch_spyre._inductor.scratchpad.sog import relayout_edges as relayout_edges_mod
-from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -278,14 +277,10 @@ def test_solver_relayout_materializes_and_runs(monkeypatch, coopt):
     torch.testing.assert_close(out.cpu(), ref, rtol=1e-3, atol=1e-3)
 
 
-def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
-    """The solver's ``decides_lx_relayouts()`` says whether it decides
-    relayouts; when it does not, no candidate is enumerated and the
-    co-optimizing solve is exactly what it was before this feature."""
+def test_solver_relayout_off_materializes_nothing(monkeypatch):
+    """With ``lx_solver_relayout`` off no candidate is enumerated, so the
+    co-optimizing solve decides no relayout."""
     observed = _arm_forced(monkeypatch)
-    monkeypatch.setattr(
-        OrToolsFamily, "decides_lx_relayouts", classmethod(lambda cls: False)
-    )
 
     def fn(t):
         return torch.relu(torch.neg(t)) + 1.0
@@ -293,7 +288,7 @@ def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
     torch.manual_seed(0)
     host = torch.randn(8, 256, 512, dtype=torch.float16)
     x = host.to("spyre")
-    with config.patch(_COOPT):
+    with config.patch({**_COOPT, "lx_solver_relayout": False}):
         out = torch.compile(fn, dynamic=False)(x)
 
     observed.assert_nothing_emitted()

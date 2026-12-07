@@ -538,11 +538,7 @@ class _Build:
             self.graph.solve.pairs = read_division_pairs(
                 self.lowering, menus, self.graph.solve
             )
-            if (
-                self.solve is not None
-                and self.solve.decides_lx_relayouts
-                and self.solve.relayout_pricing is not None
-            ):
+            if self.solve is not None and self.solve.relayout_pricing is not None:
                 self.graph.solve.relayouts = read_relayout_edges(
                     self.lowering,
                     menus,

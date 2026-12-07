@@ -406,10 +406,7 @@ def _build_optimization_graph(
     with timing_recorder.stage("stage:Scratchpad:build_graph"):
         return Builder(hardware).build(
             lowering,
-            solve=SolveReadOptions(
-                family.decides_lx_relayouts(),
-                RelayoutPricing(hardware.lx_bytes, _COST_PARAMS),
-            ),
+            solve=SolveReadOptions(RelayoutPricing(hardware.lx_bytes, _COST_PARAMS)),
             menus=_division_menus(family),
             span_overflow_menus=span_overflow_menus,
             solve_sticks=config.lx_solve_sticks,
@@ -654,11 +651,7 @@ def _solve(
     """Assign LX addresses and divisions."""
     pricing_ops = _pricing_operations(lowering, solver.buffers)
 
-    if (
-        config.auto_coarse_tiling
-        and solver.family.chooses_tilings()
-        and solver.family.linear_cost_only()
-    ):
+    if config.auto_coarse_tiling and solver.family.linear_cost_only():
         # The cost model is flat in both axes the tiling search moves along:
         # it has no term for tile size and none for cut count, so every
         # candidate tiling scores identically and the choice falls to
@@ -1281,11 +1274,7 @@ def family_chooses_tilings(family: Family) -> bool:
     split space of a family that generates its divisions. CP-SAT takes its tilings
     off the menu instead (``tilings_from_menu()``).
     """
-    return (
-        config.auto_coarse_tiling
-        and family.chooses_tilings()
-        and family.generates_divisions()
-    )
+    return config.auto_coarse_tiling and family.generates_divisions()
 
 
 def _division_space(
