@@ -8537,7 +8537,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             ),
             patch.object(allocator, "_parent_residency_edges", return_value={}),
             patch.object(allocator, "_cd_parent_matches", return_value={}),
-            patch.object(allocator, "_cd_parent_relayouts", return_value={}),
+            patch.object(allocator, "_relayout_edges_into", return_value=[]),
         ):
             in_place = allocator._determine_in_place_division_invariant(
                 graph, program=LoopProgram(graph.operations, input_names=())

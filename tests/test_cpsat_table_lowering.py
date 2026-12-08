@@ -58,9 +58,6 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
 from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_ops
 from torch_spyre._inductor.scratchpad import cpsat_table_lowering as lowering
 from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    EdgeRelayoutCharge,
-)
 
 CAP = 8192
 
@@ -736,28 +733,6 @@ def test_a_piecewise_with_no_arm_true_is_refused():
     ) as caught:
         case.lower(expr)
     assert caught.value.node == expr
-
-
-def test_an_edge_relayout_charge_is_one_table_over_its_literal_and_both_divisions():
-    """The relayout price: a 2 x 2 table over the source's and the
-    consumer's divisions, read row-major, zero while the edge does not
-    relayout."""
-    case = Case()
-    model = case.model
-    lit = model.new_bool_var("is_relayout")
-    src = model.new_int_var(0, 1, "division_src")
-    dst = model.new_int_var(0, 1, "division_dst")
-    is_relayout = sympy.Symbol("is_relayout", integer=True)
-    div_src = sympy.Symbol("division_src", integer=True, nonnegative=True)
-    div_dst = sympy.Symbol("division_dst", integer=True, nonnegative=True)
-    case.inputs[is_relayout] = (lit, [0, 1])
-    case.inputs[div_src] = (src, [0, 1])
-    case.inputs[div_dst] = (dst, [0, 1])
-    case.variables += [lit, src, dst]
-    case.values[lit], case.values[src], case.values[dst] = [0, 1], [0, 1], [0, 1]
-    case.assert_exact(
-        EdgeRelayoutCharge(is_relayout, div_src, div_dst, 2, 0, 65, 147, 0)
-    )
 
 
 @pytest.mark.parametrize(
@@ -1580,11 +1555,6 @@ GATED = [
         dict(a=5),
         id="two_terms",
     ),
-    pytest.param(
-        lambda s: EdgeRelayoutCharge(s["x"], s["d"], s["e"], 2, 0, 65, 147, 0),
-        dict(d=(0, 2), e=(0, 2)),
-        id="edge_relayout_charge",
-    ),
 ]
 
 
@@ -1752,26 +1722,6 @@ def test_a_gates_fractional_value_adds_no_rounding(monkeypatch):
     assert bound() == 0.5
     _ungated(monkeypatch)
     assert bound() > 1
-
-
-@pytest.mark.parametrize(
-    "read, realization, tables",
-    [(lambda c: c, SwitchRealization, [4]), (lambda c: c**2, TableRealization, [8])],
-    ids=["linear", "power"],
-)
-def test_an_edge_relayout_charge_is_a_gate_of_its_prices_on_its_divisions(
-    read, realization, tables
-):
-    """As many entries as the pairs of divisions; under a power it is one table over
-    its literal and both divisions."""
-    case, expr = _with(
-        lambda s: read(EdgeRelayoutCharge(s["x"], s["d"], s["e"], 2, 0, 65, 147, 0)),
-        x=(0, 2),
-        d=(0, 2),
-        e=(0, 2),
-    )
-    assert type(case.assert_exact(expr)) is realization
-    assert _tables(case.model) == tables
 
 
 def test_a_gated_term_is_0_where_its_literal_is_off_even_where_it_is_not_finite(

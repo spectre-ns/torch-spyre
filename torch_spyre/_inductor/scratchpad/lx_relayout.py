@@ -19,10 +19,12 @@ import dataclasses
 from functools import cache
 import logging
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, cast
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Optional, cast
 
 import sympy
+from sympy.core.function import AppliedUndef
+from sympy.utilities.lambdify import implemented_function
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -50,7 +52,7 @@ from ..core_mapping import (
     transfer_edges,
 )
 from ..cost_model import CostParams, relayout_ns
-from ..cost_features import relayout_cost_features
+from ..cost_features import governing_run_split, per_core_run, relayout_cost_features
 from ..lx_read_contracts import (
     LocalReadGeometry,
     LocalReadEmission,
@@ -110,23 +112,19 @@ class LXRelayoutPlan:
 
 @dataclasses.dataclass(frozen=True)
 class RelayoutCandidate:
-    """One priced way for a divided producer to stay LX-resident for one consumer.
+    """One way for a divided producer to stay LX-resident for one consumer: a
+    division pair of a read edge whose two per-core views differ but one copy
+    can move between.
 
-    Born in the allocator's enumeration (``_cd_parent_relayouts``) and carried
-    unchanged through the CP-SAT model, the extraction and the commit path: the
-    solver keys its pair literal by this record, extraction attaches the solved
-    placement (:class:`ChosenRelayout`), and the commit path folds the fired
-    members of one fired group into a :class:`LXRelayoutPlan`
-    (:class:`FiredRelayoutGroup`). Nothing downstream re-derives a view, a core
-    count or a price from primitives, so a change to what a relayout *is*
-    (another lowering kind, a measured footprint) is a change to this record
-    and to the enumeration that builds it, nowhere else.
-
-    ``group`` identifies the DESTINATION per-core view of ``parent``, interned
-    per parent by the allocator for one solve, so candidates that land on the
-    same view of the same parent can be told apart from the rest. Every read
-    edge relayouts into its own copy today; consumers sharing one copy of a
-    view is future work.
+    Born in the CP-SAT model build (:meth:`RelayoutEdge.menu`) and carried
+    unchanged through the extraction and the commit path: extraction attaches
+    the solved placement (:class:`ChosenRelayout`), and the commit path folds
+    it into a :class:`LXRelayoutPlan` (:class:`FiredRelayoutGroup`). Nothing
+    downstream re-derives a view or a core count from primitives, so a change
+    to what a relayout *is* (another lowering kind, a measured footprint) is a
+    change to this record and to the menu that builds it, nowhere else. The
+    price is not on the record: it is an expression over the two ends' split
+    symbols (:attr:`RelayoutMenu.price`), which the solver lowers once per edge.
 
     Each view carries the physical core count it was built for (every core's
     owner slot within its split), so ``num_cores`` is the source view's and
@@ -137,7 +135,7 @@ class RelayoutCandidate:
     ``source_footprint_bytes`` / ``destination_footprint_bytes`` are the
     per-core LX spans of the two views (:func:`partition_footprint`, the bound
     the committed path reserves for a relayout member since #3440), measured
-    once at enumeration: the copy buffer is sized from the destination span and
+    once, in the menu: the copy buffer is sized from the destination span and
     the plan hands both to the allocator, so the solver never reserves less for
     a shuffle than the committed path would.
     """
@@ -146,10 +144,8 @@ class RelayoutCandidate:
     consumer: str
     source_division: int
     consumer_division: int
-    group: int
     source_view: PerCoreView
     destination_view: PerCoreView
-    cost_ns: float
     source_footprint_bytes: int
     destination_footprint_bytes: int
 
@@ -204,13 +200,8 @@ class RelayoutCandidate:
                 f"relayout candidate {self.parent} -> {self.consumer} has no "
                 f"measured span (source {self.source_footprint_bytes}, destination "
                 f"{self.destination_footprint_bytes} bytes); a candidate whose "
-                "footprint is unavailable must be declined at enumeration"
+                "footprint is unavailable must be declined by the menu"
             )
-
-    @property
-    def group_key(self) -> tuple[str, int]:
-        """The solver's registry key: one destination view of one parent."""
-        return self.parent, self.group
 
 
 @dataclasses.dataclass(frozen=True)
@@ -240,7 +231,6 @@ class FiredRelayoutGroup:
     """
 
     parent: str
-    group: int
     members: tuple[ChosenRelayout, ...]
 
     @property
@@ -279,63 +269,444 @@ class FiredRelayoutGroup:
     def from_chosen(cls, chosen: Iterable[ChosenRelayout]) -> list[FiredRelayoutGroup]:
         """One group per fired edge, each edge having its own copy.
 
-        Deterministic order (sorted by parent, destination view and consumer)
-        so plan construction, and hence destination naming, is reproducible.
+        Deterministic order (sorted by parent and consumer) so plan
+        construction, and hence destination naming, is reproducible.
         """
         ordered = sorted(
-            chosen,
-            key=lambda ch: (
-                ch.candidate.parent,
-                ch.candidate.group,
-                ch.candidate.consumer,
-            ),
+            chosen, key=lambda ch: (ch.candidate.parent, ch.candidate.consumer)
         )
-        return [cls(ch.candidate.parent, ch.candidate.group, (ch,)) for ch in ordered]
+        return [cls(ch.candidate.parent, (ch,)) for ch in ordered]
 
 
-def relayouts_implied_by_plan(
-    allocation: Iterable[Any],
-) -> dict[tuple[str, str], RelayoutCandidate]:
-    """The relayouts a solved plan implies, keyed by (source, consumer).
+# The relayout price's integer encoding (``_relayout_price``): a side's rate
+# times its inverse core count stays at or below this, clear of the CP-SAT
+# printer's product bound (``cpsat_expr_printer._MAX_PRODUCT_BOUND``, 2**30).
+_PRICE_PRODUCT_BOUND = 2**29
+# Largest fixed-point scale of an inverse core count in the price: the LCM of
+# the edge's core counts when it fits, so every inverse is exact, else this,
+# with the inverses rounded.
+_PRICE_INV_SCALE_CAP = 2**10
 
-    An edge relayouts when its source is resident (has an LX address) and the
-    two chosen divisions are one of the edge's priced pairs
-    (``cd_parent_relayouts``) and not a match (``cd_parent_matches``). Both
-    ends' divisions fix both views, so nothing else decides it. A priced pair
-    never has a tiled source division, so a consumer reading a tiled source's
-    copied-out full buffer (the solver's ``via_full``) is never one of these.
 
-    The buffers are duck-typed: anything with ``name``, ``address`` and, on a
-    divided buffer, ``chosen_division``, ``cd_parent_matches`` and
-    ``cd_parent_relayouts``.
+def _division_tiled(division: Any) -> bool:
+    """A coarse-tiled division can never host a relayout, for the same reasons
+    a coarse-tiled op cannot in general (a tiled division's buffer is per-tile
+    scratch). The loop-membership edge gate covers tiling decided before the
+    solve; a tiling the solver chooses per division is marked here only."""
+    tiling = getattr(division, "tiling", None)
+    return tiling is not None and not getattr(tiling, "is_untiled", True)
+
+
+def division_split_bindings(buffer: Any) -> list[dict[sympy.Symbol, int]]:
+    """Per division of ``buffer``, the value of each of its split symbols
+    (``sym_core_divs``): what the CP-SAT printer substitutes when it tabulates
+    a function of them over the divisions."""
+    symbols = buffer.sym_core_divs
+    return [
+        {sym: int(cd.splits.get(key, 1)) for key, sym in symbols.items()}
+        for cd in buffer.core_divisions
+    ]
+
+
+def evaluate_with_functors(
+    expr: sympy.Expr, bindings: Mapping[sympy.Symbol, int]
+) -> float:
+    """``expr`` under ``bindings``, with every implemented function of the
+    bound symbols replaced by its value. ``evalf`` alone leaves a comparison
+    of two such functions undecided, so a Piecewise over one never resolves."""
+    value = sympy.sympify(expr).xreplace(
+        {sym: sympy.Integer(v) for sym, v in bindings.items()}
+    )
+    value = value.replace(
+        lambda e: isinstance(e, AppliedUndef)
+        and hasattr(e, "_imp_")
+        and not e.free_symbols,
+        lambda e: sympy.Integer(e._imp_(*e.args)),
+    )
+    return float(value)
+
+
+@dataclasses.dataclass(frozen=True)
+class RelayoutMenu:
+    """The division pairs one read edge may relayout under in one solve, and
+    what the copy costs.
+
+    ``candidates`` maps ``(source division, consumer division)`` to the pair's
+    :class:`RelayoutCandidate`. ``price`` is the copy's fitted cost in ns
+    (:func:`~torch_spyre._inductor.cost_model.relayout_ns`, times how often the
+    source runs), written over the two ends' split symbols. It is the law's
+    value, up to its integer encoding, on the listed pairs only; on any other
+    pair it means nothing, so a solver charging it must gate the edge on
+    ``candidates``. ``source_bindings`` and ``consumer_bindings`` give each
+    division's split values (:func:`division_split_bindings`), which
+    :meth:`price_ns` evaluates the price at.
     """
-    buffers = list(allocation)
-    by_name = {b.name: b for b in buffers}
-    implied: dict[tuple[str, str], RelayoutCandidate] = {}
-    for consumer in buffers:
-        relayouts = getattr(consumer, "cd_parent_relayouts", None)
-        j = getattr(consumer, "chosen_division", None)
-        if not relayouts or j is None:
-            continue
-        for parent, candidates in relayouts.items():
-            source = by_name.get(parent)
-            if source is None or source.address is None:
+
+    edge: "RelayoutEdge"
+    candidates: Mapping[tuple[int, int], RelayoutCandidate]
+    price: sympy.Expr
+    source_bindings: tuple[Mapping[sympy.Symbol, int], ...]
+    consumer_bindings: tuple[Mapping[sympy.Symbol, int], ...]
+
+    def price_ns(self, source_division: int, consumer_division: int) -> float:
+        """``price`` at one pair of divisions, in ns."""
+        return evaluate_with_functors(
+            self.price,
+            {
+                **self.source_bindings[source_division],
+                **self.consumer_bindings[consumer_division],
+            },
+        )
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class RelayoutEdge:
+    """A read edge whose consumer may read its producer through an LX copy,
+    with everything about it that does not depend on the divisions its two
+    ends choose.
+
+    The allocator builds one per edge before the solve, from the edge's own
+    gates (:func:`solver_relayout_edge_context`, the source's residency
+    eligibility, a carry written after its loop); it holds no view, pair or
+    price. A solver that decides relayouts asks :meth:`menu`, at model build,
+    which pairs of the divisions it chooses among may relayout and what that
+    costs.
+
+    ``source_views`` and ``destination_views`` give, for a list of divisions,
+    the producer's per-core write view and the consumer's per-core read view
+    of ``parent``, ``None`` where a view cannot take part in a copy (a
+    partial-reduction write, an unrepresentable slicing, a tiled division).
+    The allocator binds them to its own view cache. ``executions`` is how often
+    the parent runs (``LoopProgram.executions_estimate``): a copy of a parent in
+    a counted loop runs once per trip.
+    """
+
+    graph: GraphLowering
+    parent: str
+    consumer: str
+    parent_op: Operation
+    consumer_op: Operation
+    prod_coords: Any
+    cons_coords: Any
+    prod_space: Any
+    cons_space: Any
+    padded_axis: Optional[int]
+    local_subrange: bool
+    executions: int
+    source_views: Callable[[Sequence[Any]], Sequence[Optional[PerCoreView]]]
+    destination_views: Callable[[Sequence[Any]], Sequence[Optional[PerCoreView]]]
+
+    @property
+    def device_dims(self) -> list[int]:
+        return list(self.parent_op.layout.device_layout.device_size)
+
+    @property
+    def out_elems(self) -> int:
+        return math.prod(self.device_dims)
+
+    @property
+    def dtype_bytes(self) -> int:
+        return self.parent_op.get_dtype().itemsize
+
+    def menu(self, source: Any, consumer: Any) -> Optional[RelayoutMenu]:
+        """The pairs of ``source``'s and ``consumer``'s divisions under which
+        this edge may relayout, with the price; ``None`` when there is none.
+
+        ``source`` and ``consumer`` are the edge's two ends as the solver holds
+        them: anything with ``core_divisions`` and ``sym_core_divs``. A pair
+        is offered when its two views differ and one copy can move between
+        them: neither division tiled, the committed collector's consumer rules
+        (#3440: the core domains, then the gather rule), ownership that
+        projects into loop symbols on the frame the copy runs on, a transition
+        codegen lowers as a real movement (#3926), a measured span on both
+        sides, and the fitted law's split range and supported movement
+        (:func:`relayout_pair_supported`). Whether the copy fits in LX is the
+        solver's to check: that depends on the capacity, not on the edge.
+        """
+        source_divs = list(source.core_divisions)
+        consumer_divs = list(consumer.core_divisions)
+        source_views = list(self.source_views(source_divs))
+        destination_views = list(self.destination_views(consumer_divs))
+        device_dims = self.device_dims
+
+        # Ownership must project into loop symbols on both frames (the
+        # committed path's work_division_from_view gates), cached per view:
+        # several divisions often induce the same view. The projected division
+        # is kept, not just a bool, because the transition gate below compares
+        # the source's and the destination's for equality.
+        projected: dict[tuple, Optional[TensorWorkDivision]] = {}
+
+        def _projected(view, coords, space, frame) -> Optional[TensorWorkDivision]:
+            key = (view, frame)
+            if key not in projected:
+                try:
+                    projected[key] = work_division_from_view(
+                        view, device_dims, coords, space
+                    )
+                except ValueError:
+                    projected[key] = None
+            return projected[key]
+
+        # The per-core LX span of a view (#3440's reservation for a relayout
+        # member). Unavailable (a non-standard arrangement, an unsplittable
+        # stick axis) is a decline, as on the committed path: without a size
+        # the copy cannot be placed.
+        spans: dict[PerCoreView, Optional[int]] = {}
+
+        def _span(view: PerCoreView) -> Optional[int]:
+            if view not in spans:
+                try:
+                    spans[view] = partition_footprint(self.parent_op.layout, view)
+                except (TypeError, ValueError) as exc:
+                    logger.debug(
+                        "[lx solver relayout] %s: span unavailable for view %s: %s",
+                        self.parent,
+                        dict(view.work_slice_dims),
+                        exc,
+                    )
+                    spans[view] = None
+            return spans[view]
+
+        # The copy iterates the producer's shape, so the destination view must
+        # also project on the producer's frame (materialize_lx_relayouts
+        # commits it there and raises). A padded-K prefix read and a local
+        # subrange run the copy on the physical producer domain; otherwise it
+        # runs on the consumer's.
+        copy_frame = (
+            (self.prod_coords, self.prod_space, "prod")
+            if self.padded_axis is not None or self.local_subrange
+            else (self.cons_coords, self.cons_space, "cons")
+        )
+        destination_ok: dict[int, bool] = {}
+
+        def _destination_ok(j: int, cv: PerCoreView) -> bool:
+            # The pair-independent half of the destination's gates.
+            if j not in destination_ok:
+                destination_ok[j] = not (
+                    _division_tiled(consumer_divs[j])
+                    # Uniform tail gaps apply only to a full K row. A K split
+                    # would require ragged ownership and offset support.
+                    or (
+                        self.padded_axis is not None
+                        and dict(cv.work_slice_dims).get(self.padded_axis, 1) != 1
+                    )
+                    or (
+                        self.local_subrange
+                        and local_lx_subrange_certificate(
+                            self.graph, self.parent_op, self.consumer_op, cv, cv
+                        )
+                        is None
+                    )
+                    or _projected(cv, self.prod_coords, self.prod_space, "prod") is None
+                    or _projected(cv, *copy_frame) is None
+                    or _span(cv) is None
+                )
+            return destination_ok[j]
+
+        candidates: dict[tuple[int, int], RelayoutCandidate] = {}
+        for i, pv in enumerate(source_views):
+            if (
+                pv is None
+                or _division_tiled(source_divs[i])
+                or _projected(pv, self.prod_coords, self.prod_space, "prod") is None
+                or _projected(pv, *copy_frame) is None
+                or _span(pv) is None
+            ):
                 continue
-            i = getattr(source, "chosen_division", None)
-            if i is None or (i, j) in consumer.cd_parent_matches.get(parent, ()):
-                continue
-            hits = [
-                c
-                for c in candidates
-                if (c.source_division, c.consumer_division) == (i, j)
-            ]
-            assert len(hits) <= 1, (
-                f"relayout {parent} -> {consumer.name}: {len(hits)} candidates "
-                f"for the pair ({i}, {j})"
-            )
-            if hits:
-                implied[parent, consumer.name] = hits[0]
-    return implied
+            ncores = source_divs[i].cores_used
+            for j, cv in enumerate(destination_views):
+                # Physical ownership, not structural equality: two slot
+                # spellings of one partition are a match, never a shuffle.
+                if cv is None or pv.same_partition(cv) or not _destination_ok(j, cv):
+                    continue
+                dst_cores = consumer_divs[j].cores_used
+                # The committed collector's consumer rules (#3440): the core
+                # domains, then the gather rule on the destination view.
+                if core_domain_rejection(ncores, dst_cores):
+                    continue
+                if grouped_gather_rejection(self.consumer_op, ncores, cv):
+                    continue
+                # Distinct per-core views that collapse to one logical work
+                # division would codegen as a plain identity copy with the
+                # cross-core movement silently omitted (#3926).
+                if (
+                    _unsupported_relayout_transition_reason(
+                        cast(TensorWorkDivision, _projected(pv, *copy_frame)),
+                        cast(TensorWorkDivision, _projected(cv, *copy_frame)),
+                    )
+                    is not None
+                ):
+                    continue
+                if not relayout_pair_supported(
+                    pv, cv, ncores, device_dims, destination_num_cores=dst_cores
+                ):
+                    continue
+                candidates[i, j] = RelayoutCandidate(
+                    parent=self.parent,
+                    consumer=self.consumer,
+                    source_division=i,
+                    consumer_division=j,
+                    source_view=pv,
+                    destination_view=cv,
+                    source_footprint_bytes=cast(int, _span(pv)),
+                    destination_footprint_bytes=cast(int, _span(cv)),
+                )
+        if not candidates:
+            return None
+        return _relayout_menu(self, source, consumer, candidates)
+
+
+def _relayout_menu(
+    edge: RelayoutEdge,
+    source: Any,
+    consumer: Any,
+    candidates: dict[tuple[int, int], RelayoutCandidate],
+) -> Optional[RelayoutMenu]:
+    """``candidates`` with the edge's price over the two ends' split symbols.
+
+    The fitted law (:func:`~torch_spyre._inductor.cost_model.relayout_ns`)
+    factors into one side's quantities. With ``R`` the per-core contiguous run
+    and ``S`` the split that bounds it (:func:`per_core_run`) and ``C`` the core
+    count, a copy costs ``out_bytes * rate(g) / min(C_src, C_dst)``, where
+    ``rate(x) = (a + b log2 S_x) / (R_x dtype) + S_x / gbps`` and ``g`` is the
+    governing side, the one with the smaller ``(R, -S)``, the source on a tie
+    (:func:`governing_run_split`). So per side and per division the price needs
+    three integers: the rate, scaled; the rank of ``(R, -S)`` among both sides';
+    and the inverse core count, scaled. Each is an implemented function of the
+    side's split symbols, which the CP-SAT printer tabulates over that
+    buffer's divisions (``_print_AppliedUndef``), and the price combines them:
+
+        coefficient * Piecewise((rate_src, rank_src <= rank_dst),
+                                (rate_dst, True)) * Max(inv_src, inv_dst)
+
+    No table over pairs: the solver works out the governing side and the
+    smaller domain from the two ends' variables. A side whose divisions are
+    all priced alike, or that has no split symbol, is a constant.
+
+    Two divisions of one side with the same split values but different
+    features would need one table entry to say two things; the pairs that use
+    them are dropped. ``None`` when no pair is left.
+    """
+    p = CostParams()
+    device_dims = edge.device_dims
+    dtype_bytes = edge.dtype_bytes
+    tag = "".join(
+        ch if ch.isalnum() else "_" for ch in f"{edge.parent}__{edge.consumer}"
+    )
+
+    # Per side: the features of each division the pairs use, by split values.
+    sides = []
+    for index, buffer in ((0, source), (1, consumer)):
+        symbols = list(buffer.sym_core_divs.values())
+        bindings = division_split_bindings(buffer)
+        divisions = buffer.core_divisions
+        features: dict[int, tuple[int, int, int]] = {}
+        for pair, c in candidates.items():
+            k = pair[index]
+            if k not in features:
+                view = c.source_view if index == 0 else c.destination_view
+                run, split = per_core_run(view, device_dims)
+                features[k] = (int(run), int(split), int(divisions[k].cores_used))
+        by_key: dict[tuple[int, ...], set] = {}
+        for k, f in features.items():
+            by_key.setdefault(tuple(bindings[k][s] for s in symbols), set()).add(f)
+        ambiguous = {
+            k
+            for k in features
+            if len(by_key[tuple(bindings[k][s] for s in symbols)]) > 1
+        }
+        sides.append((symbols, bindings, features, ambiguous))
+    if sides[0][3] or sides[1][3]:
+        logger.debug(
+            "[lx solver relayout] %s -> %s: divisions %s / %s share split values "
+            "but not relayout features; their pairs are dropped",
+            edge.parent,
+            edge.consumer,
+            sorted(sides[0][3]),
+            sorted(sides[1][3]),
+        )
+        candidates = {
+            (i, j): c
+            for (i, j), c in candidates.items()
+            if i not in sides[0][3] and j not in sides[1][3]
+        }
+        if not candidates:
+            return None
+
+    used = [{pair[index] for pair in candidates} for index in (0, 1)]
+    all_features = [side[2][k] for index, side in enumerate(sides) for k in used[index]]
+    ranks = {
+        order: r
+        for r, order in enumerate(
+            sorted({(run, -split) for run, split, _ in all_features})
+        )
+    }
+    cores = {c for _, _, c in all_features}
+    lcm = math.lcm(*cores)
+    scale = lcm if lcm <= _PRICE_INV_SCALE_CAP else _PRICE_INV_SCALE_CAP
+
+    def rate(run: int, split: int) -> float:
+        # A run of zero is never a pair's governing run (the split-range gate
+        # declines it), so its rate is never charged.
+        if run <= 0:
+            return 0.0
+        s = min(p.relayout_split_max, max(p.relayout_split_min, split))
+        return (p.relayout_run_a_ns + p.relayout_run_b_ns * math.log2(s)) / (
+            run * dtype_bytes
+        ) + s / p.relayout_span_gbps
+
+    def inverse(c: int) -> int:
+        return scale // c if scale % c == 0 else max(1, round(scale / c))
+
+    top_rate = max(rate(run, split) for run, split, _ in all_features)
+    top_inverse = max(inverse(c) for c in cores)
+    if top_rate <= 0:
+        return None
+    rate_scale = _PRICE_PRODUCT_BOUND / (top_rate * top_inverse)
+
+    def side_term(index: int, field: str, value) -> sympy.Expr:
+        symbols, bindings, features, _ = sides[index]
+        table = {
+            tuple(bindings[k][s] for s in symbols): int(value(*features[k]))
+            for k in used[index]
+        }
+        if len(set(table.values())) == 1:
+            return sympy.Integer(next(iter(table.values())))
+        name = f"relayout_{field}_{('src', 'dst')[index]}_{tag}"
+
+        def lookup(*args) -> int:
+            return table.get(tuple(int(round(float(a))) for a in args), 0)
+
+        functor = implemented_function(
+            sympy.Function(name, integer=True, nonnegative=True), lookup
+        )
+        return functor(*symbols)
+
+    def scaled_rate(run, split, _cores):
+        return round(rate(run, split) * rate_scale)
+
+    def rank(run, split, _cores):
+        return ranks[run, -split]
+
+    def scaled_inverse(_run, _split, c):
+        return inverse(c)
+
+    rate_src, rate_dst = (side_term(x, "rate", scaled_rate) for x in (0, 1))
+    rank_src, rank_dst = (side_term(x, "rank", rank) for x in (0, 1))
+    inv_src, inv_dst = (side_term(x, "inv", scaled_inverse) for x in (0, 1))
+    coefficient = edge.executions * edge.out_elems * dtype_bytes / (rate_scale * scale)
+    price = (
+        sympy.Float(coefficient)
+        * sympy.Piecewise((rate_src, rank_src <= rank_dst), (rate_dst, True))
+        * sympy.Max(inv_src, inv_dst)
+    )
+    return RelayoutMenu(
+        edge=edge,
+        candidates=candidates,
+        price=price,
+        source_bindings=tuple(sides[0][1]),
+        consumer_bindings=tuple(sides[1][1]),
+    )
 
 
 def realize_relayouts(
@@ -1081,10 +1452,9 @@ def solver_relayout_edge_context(
     # (the same marker _distribute_work's division gate checks): that
     # mechanism already owns this edge's placement, so relayout must not
     # also offer a candidate for it. The fitted relayout law still prices
-    # one tile's worth; _cd_parent_relayouts (allocator.py) scales that by
-    # the parent's own loop trip count before handing a same-group candidate
-    # to the solver, so a repeated shuffle is priced at its real total cost,
-    # not once.
+    # one tile's worth; the edge's price (RelayoutEdge.menu) scales that by
+    # the parent's own loop trip count, so a repeated shuffle is priced at
+    # its real total cost, not once.
     #
     # ``program.same_iteration`` answers "do the two run in the same
     # iteration of the same loops". It is also true for an LX clone the
@@ -1679,6 +2049,44 @@ def local_lx_emission_contract(graph, name, consumer) -> LocalReadEmission | Non
     )
 
 
+def relayout_pair_supported(
+    source_view: PerCoreView,
+    destination_view: PerCoreView,
+    num_cores: int,
+    device_dims: Sequence[int],
+    params=None,
+    *,
+    destination_num_cores: int | None = None,
+) -> bool:
+    """Whether the fitted relayout law prices a copy from ``source_view`` to
+    ``destination_view`` and the movement is one codegen supports.
+
+    The governing run (:func:`governing_run_split`) must be non-empty and its
+    split inside the measured range: [``relayout_split_min``,
+    ``relayout_split_max``] for a complete repartition on both sides,
+    [``relayout_split_min``, ``_GROUPED_SPLIT_MAX``] for a grouped movement.
+    Then :func:`movement_supported`. The caller also applies the consumer's
+    core-domain and gather rules. Each view is built for its own core count:
+    ``num_cores`` for the source, ``destination_num_cores`` for the
+    destination (defaults to the source's count).
+    """
+    p = params or CostParams()
+    dst_cores = destination_num_cores or num_cores
+    run_elems, split = governing_run_split(source_view, destination_view, device_dims)
+    complete_partition = (
+        source_view.split_product == num_cores
+        and destination_view.split_product == dst_cores
+    )
+    # A complete repartition moves each element once, with no destination
+    # replicas. Use the partition law's range; the smaller core count is
+    # charged in the price: the larger slice governs send or receive work.
+    # This is an estimate for unequal domains, not a new measured cost law.
+    top = p.relayout_split_max if complete_partition else _GROUPED_SPLIT_MAX
+    if run_elems <= 0 or not p.relayout_split_min <= split <= top:
+        return False
+    return movement_supported(source_view, destination_view, num_cores, dst_cores)
+
+
 def solver_relayout_pair_cost(
     source_view: PerCoreView,
     destination_view: PerCoreView,
@@ -1690,23 +2098,26 @@ def solver_relayout_pair_cost(
     *,
     destination_num_cores: int | None = None,
 ) -> float | None:
-    """Price one candidate relayout (source view -> destination view), in ns.
+    """Price one relayout (source view -> destination view) once, in ns.
 
-    Return ``None`` for matching ownership, unsupported movement, or a split
-    outside the measured range. Permutations use the cost model's split range;
-    grouped movements use [``relayout_split_min``, ``_GROUPED_SPLIT_MAX``].
-    The caller also applies the consumer's core-domain and gather rules.
-
+    Return ``None`` where :func:`relayout_pair_supported` declines the pair.
     Unequal complete partitions use the same estimate on the smaller domain;
-    this is not a separately fitted law.
-    It charges more than the larger-domain formula, not a proven upper bound
-    on hardware time.
+    this is not a separately fitted law. It charges more than the
+    larger-domain formula, not a proven upper bound on hardware time.
 
-    Use the reporting path's feature vector and ``relayout_ns`` with the finer
-    view's geometry. Build each view for its own core
-    count: ``num_cores`` for the source and ``destination_num_cores`` for the
-    destination (defaults to the source's count).
+    The reporting path's feature vector and ``relayout_ns`` with the finer
+    view's geometry: the reference the solver's price
+    (:attr:`RelayoutMenu.price`) is checked against.
     """
+    if not relayout_pair_supported(
+        source_view,
+        destination_view,
+        num_cores,
+        device_dims,
+        params,
+        destination_num_cores=destination_num_cores,
+    ):
+        return None
     features = relayout_cost_features(
         source_view,
         destination_view,
@@ -1716,24 +2127,7 @@ def solver_relayout_pair_cost(
         dtype_bytes,
         destination_num_cores=destination_num_cores,
     )
-    run_elems, split = features.relayout_run_elems, features.relayout_split
-    p = params or CostParams()
-    complete_partition = (
-        source_view.split_product == num_cores
-        and destination_view.split_product == (destination_num_cores or num_cores)
-    )
-    # A complete repartition moves each element once, with no destination
-    # replicas. Use the partition law's range and retain the
-    # smaller core count below: the larger slice governs send or receive work.
-    # This is an estimate for unequal domains, not a new measured cost law.
-    top = p.relayout_split_max if complete_partition else _GROUPED_SPLIT_MAX
-    if run_elems <= 0 or not p.relayout_split_min <= split <= top:
-        return None
-    if not movement_supported(
-        source_view, destination_view, num_cores, destination_num_cores or num_cores
-    ):
-        return None
-    return relayout_ns(features, p)
+    return relayout_ns(features, params or CostParams())
 
 
 def collect_lx_relayout_plans(

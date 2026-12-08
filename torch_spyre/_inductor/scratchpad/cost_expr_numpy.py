@@ -37,8 +37,6 @@ from typing import Any
 import numpy as np
 import sympy
 
-from torch_spyre._inductor.scratchpad.plan_solver import EdgeRelayoutCharge
-
 
 def _fold(binary: Callable[[Any, Any], Any]) -> Callable[..., Any]:
     """An n-ary function from a binary numpy one, applied pairwise from the left."""
@@ -63,19 +61,6 @@ def _piecewise(*parts: Any) -> Any:
     for value, condition in zip(reversed(values[:-1]), reversed(conditions[:-1])):
         result = np.where(condition, value, result)
     return result
-
-
-def _edge_relayout_charge(
-    is_relayout: Any, division_src: Any, division_dst: Any, n_dst: Any, *prices: Any
-) -> Any:
-    """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
-    *prices)``: is_relayout times the price at the flattened pair index, 0 past
-    the prices, each division rounded to the nearest integer as the class's own
-    ``_imp_`` rounds it."""
-    # n_dst may arrive as a list of one length with the divisions.
-    index = _floats(np.rint)(division_src) * n_dst + _floats(np.rint)(division_dst)
-    priced = [index == k for k in range(len(prices))]
-    return is_relayout * (np.select(priced, prices, default=0.0) if priced else 0.0)
 
 
 # Add, Mul, Pow and the relationals are Python's own: a numpy array takes them entry by
@@ -105,7 +90,6 @@ NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
     sympy.ITE: np.where,
     sympy.Piecewise: _piecewise,
     sympy.KroneckerDelta: np.equal,
-    EdgeRelayoutCharge: _edge_relayout_charge,
 }
 
 

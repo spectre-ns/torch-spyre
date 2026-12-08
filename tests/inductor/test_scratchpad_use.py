@@ -2023,7 +2023,6 @@ class TestSolverCapabilities(unittest.TestCase):
     _NAMES = (
         "chooses_core_divisions",
         "supports_paired_buffers",
-        "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
@@ -2061,13 +2060,11 @@ class TestSolverCapabilities(unittest.TestCase):
             SimulatedAnnealingLayoutSolver: none,
             SaCoOptimizingSolver: {
                 **joint,
-                "decides_lx_relayouts": True,
                 "generates_divisions": True,
                 "chooses_tilings": True,
             },
             CpSatLayoutSolver: {
                 **joint,
-                "decides_lx_relayouts": True,
                 "chooses_tilings": True,
                 "tilings_from_menu": True,
                 "linear_cost_only": True,
@@ -2122,18 +2119,14 @@ class TestSolverCapabilities(unittest.TestCase):
         del missing["linear_cost_only"]
         with self.assertRaisesRegex(TypeError, "must answer linear_cost_only"):
             type("Missing", (MemoryPlanSolver,), missing)
-        for implied in ("decides_lx_relayouts", "generates_divisions"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_core_divisions"
-                ),
-            ):
-                type(
-                    "WithoutDivisions",
-                    (MemoryPlanSolver,),
-                    placement(**{**all_false, implied: True}),
-                )
+        with self.assertRaisesRegex(
+            TypeError, "generates_divisions\\(\\) requires chooses_core_divisions"
+        ):
+            type(
+                "WithoutDivisions",
+                (MemoryPlanSolver,),
+                placement(**{**all_false, "generates_divisions": True}),
+            )
 
         joint = placement(**all_false)
         joint["plan_layout_and_core_divisions"] = lambda self, cost_expr=None: []

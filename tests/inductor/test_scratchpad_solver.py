@@ -270,7 +270,7 @@ class TestLxPlanningContract(TestCase):
 
 
 def _executions(op):
-    """The same-group relayout cost multiplier ``_cd_parent_relayouts`` asks the
+    """The same-group relayout cost multiplier ``_relayout_edges_into`` asks the
     program for, on a one-op program (the op's pending levels)."""
     return LoopProgram([op], input_names=()).executions_estimate(op)
 
@@ -310,8 +310,8 @@ class TestRelayoutTripMultiplier(TestCase):
 
     def test_symbolic_trip_count_falls_back_to_one_instead_of_crashing(self):
         """A symbolic count that concretize_expr cannot resolve is priced as
-        one trip, not propagated as a symbol into RelayoutCandidate.cost_ns
-        (a float consumed by min()/round() in the solver)."""
+        one trip, not propagated as a symbol into RelayoutEdge.executions (a
+        factor of the relayout price's float coefficient)."""
         n = sympy.Symbol("n", positive=True, integer=True)
         op = types.SimpleNamespace(loop_member=self._tiled([n]))
         with self._UNRESOLVED:
@@ -371,38 +371,16 @@ class TestRelayoutTripMultiplier(TestCase):
             self.assertEqual(_loop_features(op, None)[0], 32)
 
 
-def _relayout_candidate_costs(place_parent_in_body):
-    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
-    geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
-    parent has no loop membership; it is placed in a 4-trip body or at top level.
-    """
+def _relayout_edge_executions(place_parent_in_body):
+    """How often the real ``_relayout_edges_into`` says one parent/consumer
+    edge's copy is paid, with the edge's context stubbed to admit it. The
+    parent has no loop membership; it is placed in a 4-trip body or at top
+    level. The edge's price scales by this count (``RelayoutEdge.menu``)."""
     from torch_spyre._inductor.loop_node import LoopNode
     from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
     def op(name):
-        return types.SimpleNamespace(
-            get_name=lambda: name,
-            name=name,
-            layout=types.SimpleNamespace(
-                device_layout=types.SimpleNamespace(device_size=[8, 64])
-            ),
-            get_dtype=lambda: torch.float16,
-        )
-
-    from torch_spyre._inductor.pass_utils import PerCoreView
-
-    core = sympy.Symbol("core_id")
-    # The measured configuration's two 8-core views (test_solver_relayout_candidates).
-    source = PerCoreView(
-        ((0, 2), (2, 4)),
-        ((0, sympy.floor(core / 4)), (2, sympy.Mod(core, 4))),
-        num_cores=8,
-    )
-    destination = PerCoreView(
-        ((0, 4), (2, 2)),
-        ((0, sympy.floor(core / 2)), (2, sympy.Mod(core, 2))),
-        num_cores=8,
-    )
+        return types.SimpleNamespace(get_name=lambda: name, name=name)
 
     parent, consumer = op("parent"), op("consumer")
     tree = (
@@ -411,55 +389,35 @@ def _relayout_candidate_costs(place_parent_in_body):
         else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
     )
     program = LoopProgram(tree, input_names=())
-    division = CoreDivision(splits={sympy.Symbol("m"): 8})
     allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
         "local_lx_subrange_geometry": lambda *a: None,
-        "work_division_from_view": lambda *a: object(),
-        "core_domain_rejection": lambda *a: None,
-        "grouped_gather_rejection": lambda *a: None,
-        "_unsupported_relayout_transition_reason": lambda *a: None,
-        "partition_footprint": lambda *a: 64,
-        "solver_relayout_pair_cost": lambda *a, **k: 10.0,
     }
-    views = iter([[(source, False, True)], [(destination, False, True)]])
     with (
-        config.patch(
-            {
-                "lx_solver_relayout": True,
-                "ktir_emitter": False,
-            }
-        ),
+        config.patch({"lx_solver_relayout": True, "ktir_emitter": False}),
         mock.patch.multiple(allocator_module, **patches),
-        mock.patch.object(
-            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
-        ),
     ):
-        relayouts = allocator._cd_parent_relayouts(
+        (edge,) = allocator._relayout_edges_into(
             None,
             consumer,
-            [division],
             ["parent"],
-            {"parent": [division]},
             {"parent": parent},
             {},
             {"parent": None},
             carry_writers={},
-            pair_costs={},
-            view_groups={},
             program=program,
         )
-    return [candidate.cost_ns for candidate in relayouts["parent"]]
+    return edge.executions
 
 
 def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():
     """A parent placed in a 4-trip body runs every trip, member or not, so its
-    candidate's copy is paid 4 times; at top level it runs once."""
-    assert _relayout_candidate_costs(place_parent_in_body=True) == [40.0]
-    assert _relayout_candidate_costs(place_parent_in_body=False) == [10.0]
+    copy is paid 4 times; at top level it runs once."""
+    assert _relayout_edge_executions(place_parent_in_body=True) == 4
+    assert _relayout_edge_executions(place_parent_in_body=False) == 1
 
 
 class TestTripCountEstimate(TestCase):
@@ -2201,6 +2159,26 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         self.assertIsNotNone(result["mm_out"].chosen_division)
 
 
+class _DivisionEnd:
+    """The part of a CP-SAT division wrapper ``_gate_divisions`` reads: the
+    division count, the index, and one literal per division (none for a fixed
+    end)."""
+
+    def __init__(self, model, name, n):
+        self.buffer = types.SimpleNamespace(core_divisions=[None] * n)
+        self.division = model.new_int_var(0, n - 1, name)
+        self.lits = None
+        if n > 1:
+            self.lits = [model.new_bool_var(f"{name}_is_{k}") for k in range(n)]
+            model.add_map_domain(self.division, self.lits)
+            model.add_exactly_one(self.lits)
+
+    def division_terms(self, k):
+        if not 0 <= k < len(self.buffer.core_divisions):
+            return None
+        return [] if self.lits is None else [self.lits[k]]
+
+
 @unittest.skipUnless(_HAS_ORTOOLS, "division gate tests need ortools")
 class TestCpSatDivisionGate(TestCase):
     def test_gate_preserves_exact_allowed_assignments(self):
@@ -2228,12 +2206,15 @@ class TestCpSatDivisionGate(TestCase):
                 compatible=compatible, shared=shared, fixed=fixed, negated=negated
             ):
                 model = cp_model.CpModel()
-                source = model.new_int_var(0, 0 if fixed else 1, "source")
-                dest = source if shared else model.new_int_var(0, 2, "dest")
+                source_end = _DivisionEnd(model, "source", 1 if fixed else 2)
+                dest_end = source_end if shared else _DivisionEnd(model, "dest", 3)
+                source, dest = source_end.division, dest_end.division
                 enabled = model.new_bool_var("enabled")
                 gate = enabled.Not() if negated else enabled
-                _gate_divisions(model, compatible, source, dest, gate)
-                self.assertEqual(len(model.proto.variables), 2 if shared else 3)
+                before = len(model.proto.variables)
+                _gate_divisions(model, compatible, source_end, dest_end, gate)
+                # The gate is clauses over the ends' literals: no new variable.
+                self.assertEqual(len(model.proto.variables), before)
                 solver = cp_model.CpSolver()
                 solver.parameters.num_search_workers = 1
                 solver.parameters.enumerate_all_solutions = True

@@ -50,7 +50,7 @@ from .cost_features import (
     _read_run_bytes as _read_run_bytes,
     _matmul_features as _matmul_features,
     _hbm_pattern as _hbm_pattern,
-    _per_core_run as _per_core_run,
+    per_core_run as per_core_run,
     governing_run_split as governing_run_split,
     relayout_cost_features as relayout_cost_features,
     _relayout_features as _relayout_features,

@@ -837,9 +837,9 @@ Environment Variables
        lowering with per-buffer LX dump and restore clones, so LX-resident
        buffers survive the call (default ``1``; set ``0`` to disable)
    * - ``SPYRE_LX_SOLVER_RELAYOUT``
-     - Let a co-optimizing solver that decides LX relayouts (CP-SAT and
-       the SA co-optimizer) choose them (default ``1``). Set ``0`` to offer it no relayout
-       candidates, so an edge whose views differ spills to HBM and nothing
+     - Let the CP-SAT co-optimizer choose LX relayouts, the only solver
+       that decides them (default ``1``). Set ``0`` to hand it no relayout
+       edges, so an edge whose views differ spills to HBM and nothing
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
        restickify residency and fused-axis views stay on. Used by the
        cost-model sweep to measure the spill side of an edge

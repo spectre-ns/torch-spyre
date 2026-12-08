@@ -15,7 +15,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 from abc import ABC, abstractmethod
 import itertools
 import math
@@ -31,11 +31,7 @@ if TYPE_CHECKING:
         OpSplitSpace,
         ResidencyEdge,
     )
-    from torch_spyre._inductor.scratchpad.lx_relayout import (
-        ChosenRelayout,
-        LXRelayoutPlan,
-        RelayoutCandidate,
-    )
+    from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 
 logger = get_inductor_logger("scratchpad.plan_solver")
 
@@ -348,17 +344,6 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     # an absent/empty entry means no compatible division, so the gate forbids
     # the merge/residency across that edge.
     cd_parent_matches: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
-    # parent_buf_name -> priced ``RelayoutCandidate`` records for the division
-    # pairs where the parent could stay LX-resident by RELAYING OUT to this
-    # consumer's slicing: the two views differ but are relayout-compatible (a
-    # permutation), priced by the fitted relayout law. Sibling of
-    # ``cd_parent_matches`` (which holds the free, equal-view pairs); populated
-    # only for a solver whose ``decides_lx_relayouts()`` holds, for its
-    # relayout decision variables. The record carries the views, core count,
-    # group and price, so the solver and the commit path never re-derive them.
-    cd_parent_relayouts: dict[str, list["RelayoutCandidate"]] = field(
-        default_factory=dict
-    )
     # The same relation per candidate rather than per pair: one edge per divided
     # producer this buffer reads, keyed as ``cd_parent_matches`` is. A solver
     # that generates divisions asks these instead of indexing the table, and
@@ -383,12 +368,6 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
-    # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
-    # fired candidate with the destination address (bytes) of the edge's copy.
-    # Written back by the solver when this consumer reads the parent through a
-    # relayout; each edge has its own copy, and the commit path materializes
-    # one plan per edge (``FiredRelayoutGroup.from_chosen``).
-    chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
     boundary: BufferType = BufferType.Intermediate
 
     def per_core_size(self, division: int) -> int:
@@ -418,8 +397,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 
         The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
         *shape* into the cost model; this carries its *identity*, for terms that
-        are tables over candidates rather than functions of the splits - the
-        relayout price (:class:`EdgeRelayoutCharge`) is one. Engines
+        are tables over candidates rather than functions of the splits. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
         return division_symbol(self.name)
@@ -479,104 +457,9 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 def division_symbol(buffer_name: str) -> sympy.Symbol:
     """The objective symbol for ``buffer_name``'s chosen division index (see
     :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout edge pricing its two ends) and the
-    engine's binding built from the buffer agree on name and assumptions."""
+    from a buffer's *name* and the engine's binding built from the buffer agree
+    on name and assumptions."""
     return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
-
-
-def relayout_edge_symbol(parent: str, consumer: str) -> sympy.Symbol:
-    """The objective symbol for "``consumer`` reads ``parent`` through a copy".
-
-    CP-SAT binds it to the edge's derived literal (``resident(parent)`` and the
-    two chosen divisions do not match); :func:`solved_bindings` reads it off the
-    solved plan (``consumer.chosen_relayouts``)."""
-    return sympy.Symbol(
-        f"is_relayout_{parent}__{consumer}", integer=True, nonnegative=True
-    )
-
-
-class EdgeRelayoutCharge(sympy.Function):
-    """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
-    price_0, ..., price_k)``: the shuffle price of one read edge's implied
-    relayout, ``is_relayout * price[division_src * n_dst + division_dst]``.
-
-    The copy belongs to the edge, and its destination view is the consumer's
-    read view, so the price is a table over both ends' divisions, flattened
-    row-major (``n_dst`` consumer divisions per row). A pair the edge cannot
-    relayout under prices 0: the engine forbids it while ``is_relayout`` holds.
-    An index past the table reads 0.
-
-    A table lookup written as algebra (``is_relayout * sum_k price_k *
-    KroneckerDelta(...)``) is one boolean product per priced pair once
-    ``expand`` has been over it, which on a large graph made the objective
-    tens of thousands of terms and minutes of rewriting. As a single function
-    node the term is opaque to the rewrite passes and each engine lowers it in
-    its own vocabulary: CP-SAT as one ``element`` lookup plus a charge reified
-    on the literal (``_SympyExprToCpSat._print_EdgeRelayoutCharge``),
-    ``lambdify`` through :meth:`_imp_`. ``eval`` folds it to a number once
-    ``is_relayout`` is 0, or once every argument is numeric.
-    """
-
-    is_real = True
-    is_nonnegative = True
-
-    @classmethod
-    def eval(cls, is_relayout, division_src, division_dst, n_dst, *prices):
-        if is_relayout.is_Number:
-            if is_relayout.is_zero:
-                return sympy.S.Zero
-            if division_src.is_Integer and division_dst.is_Integer:
-                k = int(division_src) * int(n_dst) + int(division_dst)
-                return is_relayout * (
-                    prices[k] if 0 <= k < len(prices) else sympy.S.Zero
-                )
-        return None
-
-    @staticmethod
-    def _imp_(is_relayout, division_src, division_dst, n_dst, *prices):
-        k = int(round(division_src)) * int(n_dst) + int(round(division_dst))
-        return is_relayout * (prices[k] if 0 <= k < len(prices) else 0)
-
-    def _sympystr(self, printer):
-        """``str()`` names the priced pairs only, ``prices={(4, 2): 65}``."""
-        is_relayout, division_src, division_dst, n_dst, *prices = self.args
-        n = int(n_dst)
-        priced = ", ".join(
-            f"({k // n}, {k % n}): {printer._print(p)}"
-            for k, p in enumerate(prices)
-            if p != 0
-        )
-        return (
-            f"{self.func.__name__}({printer._print(is_relayout)}, "
-            f"{printer._print(division_src)}, {printer._print(division_dst)}, "
-            f"prices={{{priced}}})"
-        )
-
-
-def edge_relayout_cost_term(
-    parent: str,
-    consumer: str,
-    num_parent_divisions: int,
-    num_consumer_divisions: int,
-    candidates: Sequence["RelayoutCandidate"],
-) -> sympy.Expr:
-    """The objective term of one read edge's relayout: the fitted shuffle
-    price of each priced (source division, consumer division) pair, charged
-    while the edge relayouts. ``candidates`` are the edge's pairs, each with its
-    price in nanoseconds (rounded to the objective's integer unit)."""
-    table = [sympy.S.Zero] * (num_parent_divisions * num_consumer_divisions)
-    for c in candidates:
-        assert c.parent == parent and c.consumer == consumer
-        table[c.source_division * num_consumer_divisions + c.consumer_division] = (
-            sympy.Integer(round(c.cost_ns))
-        )
-    return EdgeRelayoutCharge(
-        relayout_edge_symbol(parent, consumer),
-        division_symbol(parent),
-        division_symbol(consumer),
-        sympy.Integer(num_consumer_divisions),
-        *table,
-    )
 
 
 def solved_bindings(buffers: Sequence["LifetimeBoundBuffer"]) -> dict:
@@ -590,11 +473,6 @@ def solved_bindings(buffers: Sequence["LifetimeBoundBuffer"]) -> dict:
     bindings: dict = {}
     for buf in buffers:
         bindings[buf.sym_is_lx] = 1 if buf.address is not None else 0
-        chosen_relayouts = getattr(buf, "chosen_relayouts", None) or {}
-        for parent in getattr(buf, "cd_parent_relayouts", None) or {}:
-            bindings[relayout_edge_symbol(parent, buf.name)] = (
-                1 if parent in chosen_relayouts else 0
-            )
         chosen = getattr(buf, "chosen_division", None)
         divisions = getattr(buf, "core_divisions", None)
         if chosen is None or not divisions or not 0 <= chosen < len(divisions):
@@ -626,18 +504,25 @@ def cost_expr_record(
     *,
     context: dict | None = None,
     core_tiebreak: sympy.Expr | None = None,
+    relayouts: Sequence[Mapping[str, Any]] = (),
 ) -> dict:
     """One dump record for a solved co-optimized graph: the objective's
-    per-bundle terms and relayout charges as ``sympy.srepr`` strings (lossless,
-    ``parse_expr`` restores them), the solved symbol bindings, and every term
-    evaluated under them. ``buffers`` are the solver's returned buffers;
-    ``buffers`` names (the graph's stores) are what a reader joins on.
+    per-bundle terms and relayout prices as ``sympy.srepr`` strings (lossless,
+    ``parse_expr`` restores them, though not an implemented function's
+    values), the solved symbol bindings, and every term evaluated under them.
+    ``buffers`` are the solver's returned buffers; ``buffers`` names (the
+    graph's stores) are what a reader joins on.
 
     ``objective_ns`` is ``cost_expr`` alone. ``off_expression_ns`` is what the
     engine adds outside it for this plan
     (:meth:`CoreDivisionLayoutSolver.off_expression_ns`), and ``score_ns`` the
-    total the engine minimized (:meth:`CoreDivisionLayoutSolver.score_ns`),
-    ``objective_ns`` for an engine that minimizes ``cost_expr`` itself.
+    total the engine minimized (:meth:`CoreDivisionLayoutSolver.score_ns`);
+    for an engine that reports none, ``objective_ns`` plus the
+    ``off_expression_ns`` terms.
+
+    ``relayouts`` is the engine's report of the read edges it could relayout
+    (``CpSatLayoutSolver.relayout_report``): per edge ``source``,
+    ``consumer``, ``expr``, ``value_ns``, ``fired`` and ``pairs``.
 
     ``divisions`` carries each buffer's candidate core counts, the one chosen,
     its producers, its residency ``reason`` when one kept it out of LX, and the
@@ -645,11 +530,11 @@ def cost_expr_record(
     alternatives a decision was made over, which the objective alone cannot
     show. ``relayout_terms`` holds one entry per read edge that could relayout,
     with ``fired`` saying whether it did; ``priced_relayouts`` adds the division
-    pairs each such edge was priced over.
+    pairs each such edge was priced over, keyed by consumer, then source.
 
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
-    ``objective_ns`` exceeds the bundle and relayout terms by its value.
+    ``objective_ns`` exceeds the bundle terms by its value.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets
@@ -659,11 +544,6 @@ def cost_expr_record(
     import dataclasses
 
     bindings = solved_bindings(buffers)
-    division_counts = {
-        b.name: len(b.core_divisions)
-        for b in buffers
-        if isinstance(b, CoreDivisionBuffer)
-    }
     bundles = [
         {
             "ops": list(names),
@@ -676,43 +556,25 @@ def cost_expr_record(
     # division pairs it was priced over. Without the declined ones a reader
     # cannot tell "relayout was never on the table" from "relayout was
     # available and lost". Keyed by consumer, like ``divisions``.
-    relayout_terms = []
+    relayout_terms = [
+        {
+            "source": entry["source"],
+            "consumer": entry["consumer"],
+            "expr": entry["expr"],
+            "value_ns": entry["value_ns"] if entry["fired"] else 0.0,
+            "fired": entry["fired"],
+        }
+        for entry in relayouts
+    ]
     priced_relayouts: dict = {}
-    for b in buffers:
-        per_edge = getattr(b, "cd_parent_relayouts", None) or {}
-        chosen = getattr(b, "chosen_relayouts", None) or {}
-        by_parent = {}
-        for parent, per_parent in per_edge.items():
-            if not per_parent:
-                continue
-            by_parent[parent] = [
-                {
-                    "source_division": c.source_division,
-                    "consumer_division": c.consumer_division,
-                    "group": c.group,
-                    "cost_ns": c.cost_ns,
-                }
-                for c in per_parent
+    for entry in relayouts:
+        if entry["pairs"]:
+            priced_relayouts.setdefault(entry["consumer"], {})[entry["source"]] = [
+                dict(pair) for pair in entry["pairs"]
             ]
-            term = edge_relayout_cost_term(
-                parent,
-                b.name,
-                division_counts.get(parent, 1),
-                division_counts[b.name],
-                per_parent,
-            )
-            relayout_terms.append(
-                {
-                    "source": parent,
-                    "consumer": b.name,
-                    "expr": sympy.srepr(term),
-                    "value_ns": _evaluate(term, bindings),
-                    "fired": parent in chosen,
-                }
-            )
-        if by_parent:
-            priced_relayouts[b.name] = by_parent
     objective_ns = _evaluate(cost_expr, bindings)
+    if score_ns is None and objective_ns is not None:
+        score_ns = objective_ns + sum((off_expression_ns or {}).values())
     record = {
         "buffers": [b.name for b in buffers],
         # Buffer sizes in bytes: with the names, a key that tells kernels apart
@@ -766,7 +628,7 @@ def cost_expr_record(
         "bindings": {str(k): v for k, v in bindings.items()},
         "objective_ns": objective_ns,
         "off_expression_ns": dict(off_expression_ns or {}),
-        "score_ns": objective_ns if score_ns is None else score_ns,
+        "score_ns": score_ns,
     }
     # Additive only: context describes the record, it does not get to redefine
     # it. Without this a caller key named `bundles` would replace the terms.
@@ -887,19 +749,6 @@ class MemoryPlanSolver(ABC):
 
     @classmethod
     @abstractmethod
-    def decides_lx_relayouts(cls) -> bool:
-        """Decides, per read edge with priced candidates
-        (``CoreDivisionBuffer.cd_parent_relayouts``), whether the consumer
-        reads a resident source through an LX copy in its own view: the edge
-        relayouts exactly when the source is resident and the two chosen
-        divisions do not match, the copy occupies LX at the consumer's tick,
-        and the edge's :class:`EdgeRelayoutCharge` prices it. Writes
-        ``chosen_relayouts`` back on each consumer that reads through one. The
-        allocator enumerates relayout candidates only for such a solver; the
-        others never see one and their objective carries no relayout term."""
-
-    @classmethod
-    @abstractmethod
     def generates_divisions(cls) -> bool:
         """Generates each buffer's candidate divisions from its op's split
         space (``CoreDivisionBuffer.division_space``) rather than only choosing
@@ -930,7 +779,6 @@ class MemoryPlanSolver(ABC):
 
     _CAPABILITIES = (
         "supports_paired_buffers",
-        "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
@@ -956,7 +804,6 @@ class MemoryPlanSolver(ABC):
                 "subclasses"
             )
         for implied, prerequisite in (
-            ("decides_lx_relayouts", "chooses_core_divisions"),
             ("generates_divisions", "chooses_core_divisions"),
             ("chooses_tilings", "chooses_core_divisions"),
             ("linear_cost_only", "chooses_core_divisions"),
@@ -1086,10 +933,6 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
         index of the chosen division back to ``chosen_division`` for the
         allocator to commit. Operates on :attr:`buffers`, each of which must
         carry its enumerated candidate core divisions.
-
-        ``cost_expr`` carries each relayout edge's price as one
-        :class:`EdgeRelayoutCharge` node (:func:`edge_relayout_cost_term`),
-        which each engine lowers in its own vocabulary.
 
         Returns:
             The same buffers, with placements and chosen divisions defined.

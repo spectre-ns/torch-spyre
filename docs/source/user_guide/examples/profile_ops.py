@@ -894,6 +894,7 @@ def _relayout_workload():
         CoOptimizingAllocator,
         select_allocator,
     )
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     global _PREPARE
     if RL_MODE not in ("on", "off"):
@@ -904,11 +905,13 @@ def _relayout_workload():
             "co-optimizing allocator offers its solver relayouts"
         )
     # Ask the allocator the compile will use, so a solver that does not decide
-    # relayouts stops here with its name rather than as a FAILED run per config.
+    # relayouts (only CP-SAT does) stops here with its name rather than as a
+    # FAILED run per config.
     allocator = select_allocator()
     if not (
         isinstance(allocator, CoOptimizingAllocator)
-        and allocator.layout_planning.decides_lx_relayouts()
+        and isinstance(allocator.layout_planning, type)
+        and issubclass(allocator.layout_planning, CpSatLayoutSolver)
     ):
         raise SystemExit(
             f"relayout needs a layout solver that decides LX relayouts; "

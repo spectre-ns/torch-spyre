@@ -1,7 +1,6 @@
 # Solver-relayout feature tests: candidate enumeration and pricing
-# (device-free), the CP-SAT and SA co-optimizer decisions on handcrafted
-# instances (device-free), and end-to-end firing on compiled graphs
-# (device).
+# (device-free), the CP-SAT decisions and price on handcrafted instances
+# (device-free), and end-to-end firing on compiled graphs (device).
 # The tests patch their own solver configuration, so no special
 # environment is needed. All E2E tests run (no skips): the former
 # coarse-tiled decline test is split into a cross-group decline test

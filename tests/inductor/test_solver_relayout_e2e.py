@@ -39,7 +39,6 @@ import torch
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -57,19 +56,17 @@ if not hasattr(getattr(torch.ops, "test_solver_relayout_e2e", None), "opaque_clo
     _OPAQUE_LIB._register_fake("opaque_clone", lambda x: torch.empty_like(x))
 
 
-@pytest.fixture(params=["cpsat", "simulated_annealing"])
-def coopt(request):
-    """Co-optimizing planning under each layout solver that decides relayouts."""
-    return {"co_optimizing_lx_planning": True, "layout_solver": request.param}
+@pytest.fixture
+def coopt():
+    """Co-optimizing planning under CP-SAT, the one layout solver that decides
+    relayouts."""
+    return dict(_COOPT)
 
 
 def _no_matches(self, edges, *args, **kwargs):
-    """No division pair matches on any edge, for every engine: an empty pair
-    table, which is what CP-SAT reads, and no per-candidate residency edges,
-    which is what the annealer reads instead where both ends generate their
-    divisions (``SaCoOptimizingSolver._edge_relation``) -- without them it
-    falls back to the empty table. ``edges`` is the very dict the allocator
-    then hands the buffer as ``residency_edges``."""
+    """No division pair matches on any edge: an empty pair table, and no
+    per-candidate residency edges (``edges``, the very dict the allocator then
+    hands the buffer as ``residency_edges``)."""
     matches = {parent: [] for parent in edges}
     edges.clear()
     return matches
@@ -234,7 +231,7 @@ class _Observed:
     def assert_fired_edges_are_committed_eligible(self) -> None:
         """Parity with the committed path.
 
-        The solver enumerates candidates before divisions exist, so it mirrors
+        The solver offers pairs before any division is committed, so it mirrors
         the committed path's eligibility gates instead of calling them. Those
         gates are being rewritten under it (#4284, #3440, #4153). This pins the
         one direction that must always hold: every edge the solver fired is one
@@ -330,12 +327,20 @@ def test_solver_relayout_materializes_and_runs(monkeypatch, coopt):
 
 
 def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
-    """The solver's ``decides_lx_relayouts()`` says whether it decides
-    relayouts; when it does not, no candidate is enumerated and the
-    co-optimizing solve is exactly what it was before this feature."""
+    """Only CP-SAT decides relayouts. Under the annealer no relayout edge is
+    collected, even with every match removed, and the co-optimizing solve is
+    exactly what it was before this feature."""
     observed = _arm_forced(monkeypatch)
+    collected: list = []
+    real_edges = alloc_mod.CoOptimizingAllocator._relayout_edges_into
+
+    def spy_edges(self, *args, **kwargs):
+        edges = real_edges(self, *args, **kwargs)
+        collected.extend(edges)
+        return edges
+
     monkeypatch.setattr(
-        CpSatLayoutSolver, "decides_lx_relayouts", classmethod(lambda cls: False)
+        alloc_mod.CoOptimizingAllocator, "_relayout_edges_into", spy_edges
     )
 
     def fn(t):
@@ -344,10 +349,13 @@ def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
     torch.manual_seed(0)
     host = torch.randn(8, 256, 512, dtype=torch.float16)
     x = host.to("spyre")
-    with config.patch(_COOPT):
+    with config.patch(
+        {"co_optimizing_lx_planning": True, "layout_solver": "simulated_annealing"}
+    ):
         out = torch.compile(fn, dynamic=False)(x)
 
     observed.assert_nothing_emitted()
+    assert collected == []
     # The +1.0 makes this graph distinct from the first test's; it also makes
     # the device round an intermediate in SEN169 fp16 (1-6-9: 9 mantissa bits)
     # where the fp32 reference does not, so the comparison must allow 1 ULP:
@@ -360,8 +368,8 @@ def test_relayout_fires_naturally_on_a_hinted_graph(monkeypatch, coopt):
     """The measurement harness's own graph, un-forced: neg hinted {B:4, M:2}
     feeding relu hinted {B:2, M:4}. Co-opt candidates honor work_div hints
     (user hints take ownership of the split decision), so the two ops are
-    pinned to genuinely different divisions: no match exists, the relayout
-    table holds exactly the canonical measured pair, and the solver fires it
+    pinned to genuinely different divisions: no match exists, the edge's
+    menu offers exactly the canonical measured pair, and the solver fires it
     on economics alone (~8.8 us shuffle vs ~80 us demoted round trip). The
     only patches below are read-only spies."""
     import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
@@ -451,7 +459,7 @@ def _run_grouped_carry_sum(
     monkeypatch, coopt, *, group=4, caller_init=False, **options
 ):
     """Compile ``grouped_carry_group_sum_fn`` for 32 cores under the
-    co-optimizing solve of ``coopt`` (CP-SAT or the annealer) and run it.
+    co-optimizing solve of ``coopt`` and run it.
 
     Returns the relayout observations, the device result, the expected result
     and the op summaries of the generated kernels. The slabs are small
@@ -861,8 +869,8 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
     """Relayouts must stay within one coarse-tile scope.
 
     The two for_each_tile bodies tile different axes to retain distinct
-    scopes. Check every offered and materialized edge by its endpoint
-    metadata; valid edges inside either body may still offer relayouts.
+    scopes. Check every edge handed to the solver and every materialized
+    one by its endpoint metadata; valid edges inside either body may still offer relayouts.
     The candidate unit test also probes real sibling and nested group IDs
     to prove that the scope gate rejects them before layout inspection.
     """
@@ -885,41 +893,22 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             f"{cons_info.loop_group_id}"
         )
 
-    orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    orig_edges = alloc_mod.CoOptimizingAllocator._relayout_edges_into
 
-    def spy_tables(
-        self,
-        graph,
-        consumer_op,
-        consumer_divs,
-        parent_names,
-        divisions,
-        op_by_name,
-        *args,
-        **kwargs,
-    ):
-        out = orig_tables(
-            self,
-            graph,
-            consumer_op,
-            consumer_divs,
-            parent_names,
-            divisions,
-            op_by_name,
-            *args,
-            **kwargs,
+    def spy_edges(self, graph, consumer_op, parent_names, op_by_name, *args, **kwargs):
+        out = orig_edges(
+            self, graph, consumer_op, parent_names, op_by_name, *args, **kwargs
         )
         for op in [consumer_op, *(op_by_name.get(name) for name in parent_names)]:
             info = loop_member_view(op)
             if isinstance(info, LoopMember):
                 groups_seen.add(info.loop_group_id)
-        for parent, candidates in out.items():
-            if candidates:
-                assert_same_scope(op_by_name[parent], consumer_op)
+        for edge in out:
+            assert_same_scope(edge.parent_op, edge.consumer_op)
         return out
 
     monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
+        alloc_mod.CoOptimizingAllocator, "_relayout_edges_into", spy_edges
     )
 
     real_materialize = alloc_mod.materialize_lx_relayouts
@@ -964,10 +953,9 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
 
 def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch):
     """A coarse-tiled edge within a SINGLE for_each_tile body may be offered a
-    relayout candidate (the same-group exception in
-    ``solver_relayout_edge_context``, torch-spyre#5057), when
-    ``lx_same_tile_group_relayout`` is enabled, and that candidate's
-    cost must carry the parent's execution count as its multiplier
+    relayout (the same-group exception in ``solver_relayout_edge_context``,
+    torch-spyre#5057), when ``lx_same_tile_group_relayout`` is enabled, and
+    its price must carry the parent's execution count as its multiplier
     (``LoopProgram.executions_estimate``, see TestRelayoutTripMultiplier in
     test_scratchpad_solver.py) -- a relayout taken once but paid on every
     tile iteration is not priced the same as one taken once, and the fitted
@@ -1014,23 +1002,37 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
         def __getattr__(self, name):
             return getattr(self._program, name)
 
-    def run_and_collect_candidates(parents_run_once=False):
-        tables = []
-        orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    def run_and_collect_prices(parents_run_once=False):
+        """Each offered pair's price, by (parent, consumer, source division,
+        consumer division), and the edges the allocator handed the solver."""
+        from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutEdge
 
-        def spy_tables(self, *args, **kwargs):
+        edges, prices = [], {}
+        orig_edges = alloc_mod.CoOptimizingAllocator._relayout_edges_into
+        orig_menu = RelayoutEdge.menu
+
+        def spy_edges(self, *args, **kwargs):
             if parents_run_once:
-                # args: graph, consumer_op, consumer_divs, parent_names, ...
-                kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[3])
-            out = orig_tables(self, *args, **kwargs)
-            if out:
-                tables.append(out)
+                # args: graph, consumer_op, parent_names, ...
+                kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[2])
+            out = orig_edges(self, *args, **kwargs)
+            edges.extend(out)
             return out
+
+        def spy_menu(edge, source, consumer):
+            menu = orig_menu(edge, source, consumer)
+            for i, j in menu.candidates if menu is not None else ():
+                key = (edge.parent, edge.consumer, i, j)
+                price = menu.price_ns(i, j)
+                # A later solve of the same edge offers the same pair alike.
+                assert prices.setdefault(key, price) == price, key
+            return menu
 
         with monkeypatch.context() as m:
             m.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
+                alloc_mod.CoOptimizingAllocator, "_relayout_edges_into", spy_edges
             )
+            m.setattr(RelayoutEdge, "menu", spy_menu)
             torch._inductor.codecache.FxGraphCache.clear()
             torch._dynamo.reset()
             a = ha.to("spyre")
@@ -1043,99 +1045,34 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
                 }
             ):
                 out = torch.compile(fn, dynamic=False, fullgraph=True)(a, b)
-        candidates = [c for table in tables for cs in table.values() for c in cs]
-        return out, candidates
+        return out, edges, prices
 
-    def _key(c):
-        return (c.parent, c.consumer, c.source_division, c.consumer_division, c.group)
+    out, edges, scaled = run_and_collect_prices()
+    assert scaled, "same-group coarse-tiled edge was not offered relayout"
+    offered = {(parent, consumer) for parent, consumer, _, _ in scaled}
+    assert {
+        edge.executions for edge in edges if (edge.parent, edge.consumer) in offered
+    } == {loop_trip_count}
 
-    out, scaled_candidates = run_and_collect_candidates()
-    assert scaled_candidates, "same-group coarse-tiled edge was not offered relayout"
-    scaled_by_key = {_key(c): c.cost_ns for c in scaled_candidates}
-    assert len(scaled_by_key) == len(scaled_candidates), (
-        "candidate key collided -- some candidates were dropped from the comparison"
-    )
+    _, _, unscaled = run_and_collect_prices(parents_run_once=True)
+    assert unscaled, "forcing trip count to 1 should not remove offered pairs"
 
-    _, unscaled_candidates = run_and_collect_candidates(parents_run_once=True)
-    assert unscaled_candidates, "forcing trip count to 1 should not remove candidates"
-    unscaled_by_key = {_key(c): c.cost_ns for c in unscaled_candidates}
-    assert len(unscaled_by_key) == len(unscaled_candidates), (
-        "candidate key collided -- some candidates were dropped from the comparison"
-    )
-
-    assert scaled_by_key.keys() == unscaled_by_key.keys()
-    for key, scaled_cost in scaled_by_key.items():
-        unscaled_cost = unscaled_by_key[key]
-        # pair_cost itself carries no trip-count factor (that is the whole point
-        # of multiplying it in locally), so both runs share the same
-        # deterministic base and the scaling must be exact, not approximate.
-        assert scaled_cost == unscaled_cost * loop_trip_count, (
-            f"candidate {key} cost {scaled_cost} is not the per-trip cost "
+    assert scaled.keys() == unscaled.keys()
+    for key, scaled_cost in scaled.items():
+        unscaled_cost = unscaled[key]
+        # The fitted law carries no trip-count factor (that is the whole point
+        # of multiplying it in at the edge), so both runs share the same
+        # deterministic base; the scaling is the price coefficient's, up to
+        # float rounding.
+        assert scaled_cost == pytest.approx(
+            unscaled_cost * loop_trip_count, rel=1e-12
+        ), (
+            f"pair {key} price {scaled_cost} is not the per-trip price "
             f"{unscaled_cost} scaled by the loop trip count ({loop_trip_count})"
         )
 
     ref = ((torch.abs(ha.float()) + hb.float()) * 2).to(torch.float16)
     torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)
-
-
-def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
-    """The simulated-annealing engine decides relayouts, so its objective
-    carries the copies' price terms, and it must bind every one of them: with a
-    symbol it cannot bind, the annealer would silently drop the WHOLE cost
-    objective and fall back to memory-only scoring, under which no relayout is
-    ever decided (the regression this guards). Same hinted graph as the natural
-    firing test above, under the annealer: it compiles, computes the right
-    numbers, fires the relayout, and scores with the real cost expression."""
-    import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
-    from torch_spyre._inductor import spyre_hint
-    from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_mod
-
-    observed = _Observed(monkeypatch, force=False)
-    score_fns: list = []
-    real_build = sa_mod.SaCoOptimizingSolver._build_score_fn
-
-    def spy_build(self, cost_expr):
-        fn = real_build(self, cost_expr)
-        score_fns.append((cost_expr, fn))
-        return fn
-
-    monkeypatch.setattr(sa_mod.SaCoOptimizingSolver, "_build_score_fn", spy_build)
-
-    def fn(t):
-        with spyre_hint(work_div={"B": 4, "M": 2}):
-            hidden = torch.neg(t)
-        with spyre_hint(work_div={"B": 2, "M": 4}):
-            return torch.relu(hidden)
-
-    torch.manual_seed(0)
-    host = torch.randn(8, 256, 512, dtype=torch.float16)
-    for name, size in (("B", 8), ("M", 256), ("K", 512)):
-        _pnd.declare_tensor_dim(name, size)
-    x = _pnd.name_tensor_dims(host.to("spyre"), ["B", "M", "K"])
-    with config.patch(
-        {
-            "co_optimizing_lx_planning": True,
-            "layout_solver": "simulated_annealing",
-        }
-    ):
-        out = torch.compile(fn, dynamic=False)(x)
-
-    observed.assert_emitted_in_lx(expected_plans=1)
-    assert score_fns, "the annealer never built a score function"
-    assert any(
-        str(sym).startswith("is_relayout_")
-        for cost_expr, _score_fn in score_fns
-        if cost_expr is not None
-        for sym in cost_expr.free_symbols
-    ), "no relayout price term reached the annealer"
-    for cost_expr, score_fn in score_fns:
-        assert cost_expr is not None, "the allocator produced no cost expression"
-        assert score_fn is not None, (
-            "the annealer fell back to the memory-only objective: a symbol in the "
-            "cost expression could not be bound"
-        )
-    ref = torch.relu(torch.neg(host.float())).to(torch.float16)
-    torch.testing.assert_close(out.cpu(), ref, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -2048,7 +1985,7 @@ def test_prefix_linear_reads_a_separate_full_backing_lx_gather(monkeypatch):
 
 
 def test_prefix_linear_without_served_copy_spills_the_source(monkeypatch):
-    """Removing this edge's candidates must remove its route to LX residency."""
+    """Removing this relayout edge must remove its route to LX residency."""
     _run_prefix_linear_case(monkeypatch, mode="no_copy")
 
 
@@ -2072,30 +2009,14 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
     )
 
     observed = _Observed(monkeypatch, force=False)
-    prefix_sources, removed_candidates, source_residency = set(), [], []
-    real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    prefix_sources, removed_edges, source_residency = set(), [], []
+    real_edges = alloc_mod.CoOptimizingAllocator._relayout_edges_into
 
-    def tables(
-        allocator,
-        graph,
-        consumer,
-        consumer_divs,
-        parents,
-        divisions,
-        op_by_name,
-        *args,
-        **kwargs,
+    def relayout_edges(
+        allocator, graph, consumer, parents, op_by_name, *args, **kwargs
     ):
-        result = real_tables(
-            allocator,
-            graph,
-            consumer,
-            consumer_divs,
-            parents,
-            divisions,
-            op_by_name,
-            *args,
-            **kwargs,
+        result = real_edges(
+            allocator, graph, consumer, parents, op_by_name, *args, **kwargs
         )
         for parent in parents:
             if parent not in op_by_name or consumer is None:
@@ -2104,9 +2025,10 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 continue
             prefix_sources.add(parent)
             if mode == "no_copy":
-                # Remove only the actual prefix edge's candidates, leaving all
-                # unrelated allocator choices intact.
-                removed_candidates.extend(result.pop(parent, []))
+                # Remove only the actual prefix edge, leaving all unrelated
+                # allocator choices intact.
+                removed_edges.extend(e for e in result if e.parent == parent)
+                result = [e for e in result if e.parent != parent]
         return result
 
     real_post_solve = alloc_mod.CoOptimizingAllocator._post_solve
@@ -2119,7 +2041,9 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         )
         return real_post_solve(allocator, graph, allocation)
 
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
+    monkeypatch.setattr(
+        alloc_mod.CoOptimizingAllocator, "_relayout_edges_into", relayout_edges
+    )
     monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)
 
     rejected, restored, final_kernels = [], [], []
@@ -2272,7 +2196,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         "the fixture did not reach the prefix edge"
     )
     if mode == "no_copy":
-        assert removed_candidates, "the negative arm removed no prefix candidates"
+        assert removed_edges, "the negative arm removed no prefix edge"
         assert all(address is None for _, address in source_residency), (
             f"a prefix producer resided without a served gather: {source_residency}"
         )

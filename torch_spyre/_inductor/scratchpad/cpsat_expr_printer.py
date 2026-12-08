@@ -31,7 +31,7 @@ import math
 import operator
 from fractions import Fraction
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import sympy
@@ -332,6 +332,18 @@ class _SympyExprToCpSat(Printer):
         cost_expr = self._rewrite(cost_expr)
         logger.debug("[CP-SAT layout solver] cost expr (linearized): %s", cost_expr)
         return self._print(cost_expr)
+
+    def gated(self, literal: "cp_model.IntVar", expr: sympy.Expr) -> Any:
+        """``expr`` while ``literal`` holds and 0 otherwise, as a CP-SAT
+        expression. ``expr`` is lowered as written, without :meth:`convert`'s
+        rewrites, so it must already be in a form the print methods take: an
+        implemented function of one buffer's splits, a comparison of two, a
+        Max, a product of those (for example ``RelayoutMenu.price``). Raises
+        what the print methods raise for any other form."""
+        value = self._print(sympy.sympify(expr))
+        if isinstance(value, (int, float)):
+            return value * literal
+        return self._print_multiply_two(literal, value)
 
     def _rewrite(self, cost_expr: sympy.Expr) -> sympy.Expr:
         """The symbolic rewrites that bring ``cost_expr`` into the form the
@@ -788,8 +800,8 @@ class _SympyExprToCpSat(Printer):
     def _print_KroneckerDelta(self, expr):
         """``KroneckerDelta(division_X, k)`` -> the reified literal
         ``division == k`` of buffer X (``_CoreDivisionBufferWithCpVars.
-        division_is``), so a table term such as the relayout price lowers to a
-        product of literals. sympy canonicalises the argument order, so the
+        division_is``), so a table term over candidates lowers to a product of
+        literals. sympy canonicalises the argument order, so the
         symbol and the constant are found by type, not position."""
         symbols = [a for a in expr.args if isinstance(a, sympy.Symbol)]
         constants = [a for a in expr.args if isinstance(a, sympy.Integer)]
@@ -799,74 +811,6 @@ class _SympyExprToCpSat(Printer):
         if wrapper is None:
             raise NotImplementedError(f"no division variable for {symbols[0]}")
         return wrapper.division_is(int(constants[0]))
-
-    def _print_EdgeRelayoutCharge(self, expr):
-        """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
-        price_0, ...)`` (a read edge's relayout price) -> a charge variable
-        bounded below by the price of each priced pair (the flattened index
-        ``division_src * n_dst + division_dst``) while the edge's literal and
-        both ends' ``division_is`` literals hold. The objective minimizes the
-        charge, so it equals the chosen pair's price while the edge fires and 0
-        otherwise; this holds only because the charge enters the objective as a
-        positive term. A dense ``element`` over the padded table would make
-        presolve expand one indicator per entry. An edge the solve did not model
-        (no literal bound to ``is_relayout``, or an end with no division
-        variable) can never relayout and prices 0."""
-        is_relayout, division_src, division_dst, n_dst, *prices = expr.args
-        table = [int(p) for p in prices]
-        n = int(n_dst)
-        if is_relayout.is_Number:
-            if is_relayout.is_zero:
-                return 0
-            raise NotImplementedError(f"not implemented. expr: {expr}")
-        lit = self._sym_map.get(is_relayout.name)
-        if lit is None:
-            return 0
-
-        def index_of(division):
-            if division.is_Integer:
-                return int(division), None
-            wrapper = self._sym_map.get(f"_division_of_{division.name}")
-            if wrapper is None:
-                return None, None
-            return None, wrapper
-
-        i, src = index_of(division_src)
-        j, dst = index_of(division_dst)
-        if (i is None and src is None) or (j is None and dst is None):
-            return 0
-        rows = len(src.buffer.core_divisions) if src is not None else i + 1
-        table += [0] * (rows * n - len(table))
-        table = table[: rows * n]
-        top = max(table, default=0)
-        if top <= 0:
-            return 0
-        name = f"{is_relayout.name}_{self._count}"
-        self._count += 1
-
-        def is_division(wrapper, fixed, k):
-            # The literals saying an end chose division k: [] when it is the
-            # end's only choice, None when it can never be chosen.
-            if wrapper is None:
-                return [] if k == fixed else None
-            if len(wrapper.buffer.core_divisions) == 1:
-                return [] if k == 0 else None
-            return [wrapper.division_is(k)]
-
-        # A lower bound per priced pair instead of an element over the dense
-        # (rows x n) table: the objective minimizes the charge, so it settles at
-        # the price of the chosen pair while the edge fires, and at 0 otherwise.
-        # Valid only because the charge enters the objective as a positive term.
-        charge = self._model.new_int_var(0, top, f"relayout_charge_{name}")
-        for flat, price in enumerate(table):
-            if price <= 0:
-                continue
-            a = is_division(src, i, flat // n)
-            b = is_division(dst, j, flat % n)
-            if a is None or b is None:
-                continue
-            self._model.add(charge >= price).only_enforce_if([lit, *a, *b])
-        return charge
 
     def _print_AppliedUndef(self, expr):
         """An implemented function of one buffer's splits (a functor of its work

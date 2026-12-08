@@ -1113,7 +1113,7 @@ def _hbm_pattern(op, is_reduction: bool, out_dims) -> str:
         return ""
 
 
-def _per_core_run(view, device_dims) -> tuple:
+def per_core_run(view, device_dims) -> tuple:
     """(contiguous device elements one core owns per run, split of the dim that
     bounds it) for a PerCoreView over ``device_dims``.
 
@@ -1141,8 +1141,8 @@ def governing_run_split(source_view, destination_view, device_dims) -> tuple:
     by the extractor here and the solver's candidate enumeration
     (``lx_relayout.solver_relayout_pair_cost``) so the two paths cannot drift.
     """
-    src = _per_core_run(source_view, device_dims)
-    dst = _per_core_run(destination_view, device_dims)
+    src = per_core_run(source_view, device_dims)
+    dst = per_core_run(destination_view, device_dims)
     return min(src, dst, key=lambda t: (t[0], -t[1]))
 
 

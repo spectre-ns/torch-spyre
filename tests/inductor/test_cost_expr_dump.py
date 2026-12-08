@@ -24,30 +24,17 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
-from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-from torch_spyre._inductor.scratchpad.lx_relayout import (
-    ChosenRelayout,
-    RelayoutCandidate,
-)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
-    EdgeRelayoutCharge,
     TileAxis,
     TileSpec,
     cost_expr_record,
-    relayout_edge_symbol,
     solved_bindings,
 )
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
-
-_CORE = sympy.Symbol("core_id")
-
-
-def _view(slot: int) -> PerCoreView:
-    return PerCoreView(((1, 4),), ((1, sympy.Mod(_CORE + slot, 4)),), 4)
 
 
 def _buffers():
@@ -63,24 +50,41 @@ def _buffers():
         [1, 2],
         core_divisions=[CoreDivision(splits={1: 4})],
         parents=["P"],
-        cd_parent_relayouts={
-            "P": [
-                RelayoutCandidate(
-                    parent="P",
-                    consumer="C",
-                    source_division=1,
-                    consumer_division=0,
-                    group=0,
-                    source_view=_view(0),
-                    destination_view=_view(1),
-                    cost_ns=3000.0,
-                    source_footprint_bytes=16,
-                    destination_footprint_bytes=16,
-                )
-            ]
-        },
+        cd_parent_matches={"P": []},
     )
     return p, c
+
+
+def _solved_with_a_relayout(prices):
+    """``_buffers`` solved under CP-SAT with a relayout edge P -> C priced
+    ``prices`` (pair -> ns) and P's spill at 4000 ns: the record's inputs as
+    the allocator takes them from the solver."""
+    pytest.importorskip("ortools")
+    from test_solver_relayout_decision import _Edge
+
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        CpSatLayoutSolver,
+    )
+
+    p, c = _buffers()
+    bundle_terms = [
+        (["P"], 4000 * (1 - p.sym_is_lx)),
+        (["C"], 2000 * (1 - c.sym_is_lx)),
+    ]
+    cost_expr = sum(term for _, term in bundle_terms)
+    solver = CpSatLayoutSolver(
+        [p, c], 64, alignment=1, relayout_edges=[_Edge("C", prices)]
+    )
+    solver.plan_layout_and_core_divisions(cost_expr)
+    rec = cost_expr_record(
+        cost_expr,
+        bundle_terms,
+        [p, c],
+        CostParams(),
+        off_expression_ns=solver.off_expression_ns(),
+        relayouts=solver.relayout_report(),
+    )
+    return p, c, rec
 
 
 def test_solved_bindings_read_the_plan_like_the_annealer():
@@ -121,53 +125,23 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
 
 
 def test_record_evaluates_every_term_under_the_solved_plan():
-    p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
-    (candidate,) = c.cd_parent_relayouts["P"]
-    c.chosen_relayouts = {"P": ChosenRelayout(candidate, 32)}
-    spill = 4000 * (1 - p.sym_is_lx) + 2000 * (1 - c.sym_is_lx)
-    bundle_terms = [
-        (["P"], 4000 * (1 - p.sym_is_lx)),
-        (["C"], 2000 * (1 - c.sym_is_lx)),
-    ]
-    cost_expr = spill + CoOptimizingAllocator._relayout_cost([p, c])
-    rec = cost_expr_record(cost_expr, bundle_terms, [p, c], CostParams())
+    """The cost expression's terms at the solved plan, and the relayout the
+    solver charged beside it: P relayouts under its division 1 (3000 ns, less
+    than its 4000 ns spill), so the expression is 0 and the score 3000."""
+    p, c, rec = _solved_with_a_relayout({(0, 0): 5000.0, (1, 0): 3000.0})
+    assert (p.chosen_division, c.chosen_division) == (1, 0)
     assert rec["buffers"] == ["P", "C"]
     assert [b["value_ns"] for b in rec["bundles"]] == [0.0, 0.0]
     (rt,) = rec["relayout_terms"]
     assert (rt["source"], rt["consumer"], rt["fired"]) == ("P", "C", True)
     assert rt["value_ns"] == 3000.0, "P chose division 1, priced 3000 ns"
-    assert rec["objective_ns"] == 3000.0
+    assert rec["objective_ns"] == 0.0, "the cost expression alone"
+    assert rec["off_expression_ns"] == {"relayouts": 3000.0}
+    assert rec["score_ns"] == 3000.0
     assert rec["params"]["bw_peak_gbps"] == CostParams().bw_peak_gbps
-    # srepr round-trips, including the EdgeRelayoutCharge node.
-    back = sympy.parse_expr(
-        rt["expr"], local_dict={"EdgeRelayoutCharge": EdgeRelayoutCharge}
-    )
-    assert back.free_symbols == {
-        relayout_edge_symbol("P", "C"),
-        p.sym_division,
-        c.sym_division,
-    }
-
-
-def test_edge_relayout_charge_prints_only_the_priced_pairs():
-    """``str()`` keys each nonzero price by its (source, consumer) division
-    pair; ``srepr`` keeps the full row-major table, so the dump still
-    round-trips."""
-    lit = sympy.Symbol("is_relayout_P__C", integer=True, nonnegative=True)
-    src = sympy.Symbol("division_P", integer=True, nonnegative=True)
-    dst = sympy.Symbol("division_C", integer=True, nonnegative=True)
-    charge = EdgeRelayoutCharge(lit, src, dst, 2, 0, 65, 147, 0)
-    assert str(charge) == (
-        "EdgeRelayoutCharge(is_relayout_P__C, division_P, division_C, "
-        "prices={(0, 1): 65, (1, 0): 147})"
-    )
-    assert str(2 * charge + 1).startswith("2*EdgeRelayoutCharge(")
-    back = sympy.parse_expr(
-        sympy.srepr(charge), local_dict={"EdgeRelayoutCharge": EdgeRelayoutCharge}
-    )
-    assert back == charge
+    # The price is a function of P's split symbols; srepr keeps them.
+    back = sympy.parse_expr(rt["expr"])
+    assert back.free_symbols == set(p.sym_core_divs.values())
 
 
 def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
@@ -266,19 +240,18 @@ def test_a_buffer_carries_the_reason_it_never_reached_the_solver():
 
 def test_priced_relayouts_record_the_copies_that_were_not_taken():
     """``relayout_terms`` says per edge whether it fired. Without the priced
-    candidates a reader cannot tell "relayout was never on the table" from "it
-    was available and lost"."""
-    p, c = _buffers()
-    p.address, p.chosen_division = 0, 1
-    c.address, c.chosen_division = 16, 0
-    rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
+    pairs a reader cannot tell "relayout was never on the table" from "it was
+    available and lost": here the copy (50000 ns) loses to P's 4000 ns spill."""
+    p, _, rec = _solved_with_a_relayout({(1, 0): 50000.0})
+    assert p.address is None
     (rt,) = rec["relayout_terms"]
     assert rt["fired"] is False and rt["value_ns"] == 0.0
+    assert rec["off_expression_ns"] == {"relayouts": 0}
     priced = rec["priced_relayouts"]
     assert list(priced) == ["C"], "keyed by the consumer, as divisions are"
-    (cand,) = priced["C"]["P"]
-    assert cand["cost_ns"] == 3000.0
-    assert (cand["source_division"], cand["consumer_division"]) == (1, 0)
+    (pair,) = priced["C"]["P"]
+    assert pair["cost_ns"] == 50000.0
+    assert (pair["source_division"], pair["consumer_division"]) == (1, 0)
 
 
 def test_emit_json_line_appends_one_record_per_call(tmp_path):

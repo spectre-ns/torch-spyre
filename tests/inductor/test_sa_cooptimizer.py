@@ -68,7 +68,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivision,
     CoreDivisionBuffer,
-    EdgeRelayoutCharge,
     TileAxis,
     TileSpec,
     cost_expr_record,
@@ -903,8 +902,7 @@ def _chain_caps(buffers):
 
 def _live_state(solver):
     """The observable joint state: layout addresses, packer quality, divisions,
-    the eligible count and mask ``W`` implies, and the relayout copies switched
-    on and eligible (tracked, so a restore must rewind them)."""
+    the eligible count and mask ``W`` implies."""
     return (
         list(solver.packer.addresses),
         solver.packer.quality(),
@@ -914,8 +912,6 @@ def _live_state(solver):
         [(c.key, c.menu_index) for c in solver.chosen],
         solver._n_eligible,
         bytes(solver._eligible_mask),
-        sorted(solver._relayout_on),
-        sorted(solver._eligible_copies),
     )
 
 
@@ -1538,15 +1534,16 @@ class CostExprScoringTest(TestCase):
     def test_the_division_symbol_binds_a_generated_choice_to_its_menu_position(
         self,
     ):
-        # A table term over candidates (the relayout price) is indexed by menu
-        # position. A generated config carries no ``menu_index``, so it must be
-        # resolved by choice; one the menu does not carry (here, any tiled one)
-        # has no position and must read as unpriced, never as some entry.
+        # A term over the division's identity is indexed by menu position. A
+        # generated config carries no ``menu_index``, so it must be resolved by
+        # choice; one the menu does not carry (here, any tiled one) has no
+        # position and must read as unpriced, never as some entry.
         buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
-        # One consumer division, so the price is the source's alone.
-        cost_expr = EdgeRelayoutCharge(1, buf.sym_division, 0, 1, *prices)
+        # Position p costs ``prices[p]``; an unpriced division binds to -1, which
+        # prices at zero.
+        cost_expr = (buf.sym_division + 1) * 1000
         solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNotNone(solver._score_fn)

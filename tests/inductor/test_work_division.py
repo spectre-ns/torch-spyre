@@ -3662,7 +3662,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             stack.enter_context(
                 patch.object(
-                    allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
+                    allocator, "_relayout_edges_into", side_effect=lambda *a, **k: []
                 )
             )
             stack.enter_context(patch.object(allocator, "_set_one_allocation"))
@@ -4221,21 +4221,17 @@ class TestCarryWriterEdges(unittest.TestCase):
                 ),
             ),
         ):
-            relayouts = self.allocator._cd_parent_relayouts(
+            edges = self.allocator._relayout_edges_into(
                 self.graph,
                 reader,
-                [CoreDivision()],
                 ["storage"],
-                {"storage": [CoreDivision()]},
                 {op.get_name(): op for op in self.graph.operations},
                 {},
                 self.residency,
                 carry_writers=carry_writers,
-                pair_costs={},
-                view_groups={},
                 program=LoopProgram(self.graph),
             )
-        self.assertEqual(relayouts, {})
+        self.assertEqual(edges, [])
         self.assertIsNone(self.residency["storage"])
         return asked
 

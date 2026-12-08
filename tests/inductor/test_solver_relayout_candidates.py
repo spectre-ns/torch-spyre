@@ -14,11 +14,11 @@
 
 """Per-division-pair relayout candidate pricing for the CP-SAT solver.
 
-Pins ``solver_relayout_pair_cost`` (the per-pair gate + price the CP-SAT
-candidate tables are built from) and ``governing_run_split`` (the shared
-geometry rule) against the same known views and fitted-law rows the reporting
-path is pinned to, so the enumeration path and the reporting path cannot
-drift apart.
+Pins ``solver_relayout_pair_cost`` (the per-pair gate and the reference
+price the CP-SAT relayout price, ``RelayoutMenu.price``, is checked against)
+and ``governing_run_split`` (the shared geometry rule) against the same known
+views and fitted-law rows the reporting path is pinned to, so the solver path
+and the reporting path cannot drift apart.
 """
 
 import math
@@ -34,7 +34,6 @@ from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import _intern_view_group
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     core_domain_rejection,
@@ -385,8 +384,8 @@ def test_coarse_tiled_endpoints_are_declined_at_the_edge_gate():
 
 # --- Solver gate vs committed gate ------------------------------------------
 #
-# The solver prices candidates before divisions exist, so it cannot call the
-# committed path's gates; it mirrors them. The committed movement gate is being
+# The CP-SAT model offers a pair from each division's views before any division
+# is committed, so it cannot call the committed path's gates; it mirrors them. The committed movement gate is being
 # rewritten (#4284 replaces ``_compatible_partitions`` with
 # ``movement_supported``; #3440 widens it to grouped gathers and broadcasts).
 # The solver's gate must stay "never looser": everything it admits, the
@@ -399,9 +398,6 @@ def test_coarse_tiled_endpoints_are_declined_at_the_edge_gate():
 _TWO_OWNERS_ON_8 = PerCoreView(((2, 2),), ((2, Mod(_CORE_ID, 2)),), num_cores=8)
 _QUARTER_PLAIN = PerCoreView(((2, 4),), ((2, _CORE_ID),), num_cores=4)
 _QUARTER_MOD = PerCoreView(((2, 4),), ((2, Mod(_CORE_ID, 4)),), num_cores=4)
-_HALF_ON_4 = PerCoreView(
-    ((0, 2), (2, 2)), ((0, floor(_CORE_ID / 2)), (2, Mod(_CORE_ID, 2))), num_cores=4
-)
 
 
 def test_same_ownership_in_two_spellings_is_not_a_relayout():
@@ -423,10 +419,8 @@ def test_same_ownership_in_two_spellings_is_not_a_relayout():
             consumer="buf1",
             source_division=0,
             consumer_division=1,
-            group=0,
             source_view=_QUARTER_PLAIN,
             destination_view=_QUARTER_MOD,
-            cost_ns=1.0,
             source_footprint_bytes=1,
             destination_footprint_bytes=1,
         )
@@ -471,10 +465,8 @@ def test_candidate_without_a_measured_span_is_rejected():
             consumer="buf1",
             source_division=0,
             consumer_division=1,
-            group=0,
             source_view=_SRC,
             destination_view=_DST,
-            cost_ns=1.0,
             source_footprint_bytes=128,
             destination_footprint_bytes=0,
         )
@@ -640,20 +632,6 @@ def test_complete_destination_rejects_nonuniform_fanout(balanced):
         {0: 3, 1: 3, 2: 3, 3: 3} if balanced else {0: 4, 1: 8, 2: 8, 3: 4}
     )
     assert lx_relayout.movement_supported(source, destination, 4, 12) == balanced
-
-
-def test_destination_views_are_interned_by_ownership():
-    """Two consumers whose candidates land on the same physical view of one
-    parent must share ONE group (one shuffle serves both), even when the two
-    views spell the slot expression differently."""
-    groups: dict = {}
-    assert _intern_view_group(groups, _QUARTER_PLAIN) == 0
-    assert _intern_view_group(groups, _QUARTER_MOD) == 0  # same owners -> same group
-    assert _intern_view_group(groups, _HALF_ON_4) == 1  # different owners -> new group
-    assert _intern_view_group(groups, _QUARTER_PLAIN) == 0
-    # Keyed by physical ownership, which both spellings share.
-    assert list(groups) == [_QUARTER_PLAIN.partition_key, _HALF_ON_4.partition_key]
-    assert _QUARTER_MOD.partition_key == _QUARTER_PLAIN.partition_key
 
 
 def test_consumer_rules_are_shared_with_the_committed_collector(monkeypatch):

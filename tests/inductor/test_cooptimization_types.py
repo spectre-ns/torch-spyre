@@ -69,10 +69,6 @@ class _NoOpSolver(CoreDivisionLayoutSolver):
         return False
 
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return False
-
-    @classmethod
     def generates_divisions(cls) -> bool:
         return False
 

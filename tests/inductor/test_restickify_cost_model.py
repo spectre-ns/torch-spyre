@@ -866,21 +866,14 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 buffers = build(*args, **kwargs)
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
-                if failure == "source_clone":
-                    extra = CoreDivisionBuffer(
-                        "input", 128, [0, 1], core_divisions=[CoreDivision()]
-                    )
-                else:
-                    # A reader that may relayout ``stage``: the pricing sees a
-                    # priced candidate on the edge, not a copy buffer.
-                    extra = CoreDivisionBuffer(
-                        "shuffle_reader",
-                        128,
-                        [0, 1],
-                        core_divisions=[CoreDivision()],
-                        parents=[stage.name],
-                        cd_parent_relayouts={stage.name: [object()]},
-                    )
+                if failure == "relayout":
+                    # A read of ``stage`` the solver may relayout: the pricing
+                    # sees the edge, not a copy buffer.
+                    allocator._relayout_edges.append(SimpleNamespace(parent=stage.name))
+                    return buffers
+                extra = CoreDivisionBuffer(
+                    "input", 128, [0, 1], core_divisions=[CoreDivision()]
+                )
                 return [*buffers, extra]
 
             monkeypatch.setattr(

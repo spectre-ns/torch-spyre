@@ -68,15 +68,21 @@ a merged unit to one rectangle over the union of its members' lifetimes, which i
 conservative enough that the squeeze can occasionally need more room than the
 solver's own answer; when it would not fit, the solver's offsets are kept.
 
-**LX relayouts** ride on the same machinery. Each read edge with priced pairs
-gets a *derived* literal (``_ImpliedRelayout``): true iff the source is resident
-and the edge neither matches nor reads the copied-out full buffer, and then only
-under one of its priced pairs. The gate thus becomes "slicing match, or a
-relayout". The literal owns an optional rectangle at the consumer's tick, as
-tall as the destination span of the consumer's chosen division, in the same 2D
-no-overlap, and an ``EdgeRelayoutCharge`` price over both divisions. Consumers
-do not share a copy. Under the fallback objective a shuffle is unpriced and
-would look free, so every relayout literal is pinned false there.
+**LX relayouts** ride on the same machinery, and only this solver decides
+them. The allocator hands it the read edges that may relayout
+(``relayout_edges``, :class:`~torch_spyre._inductor.scratchpad.lx_relayout.RelayoutEdge`),
+with nothing about divisions. At model build each edge whose two ends choose a
+division here asks for its menu (``RelayoutEdge.menu``): the division pairs a
+copy can move between, and the copy's price over the two ends' split symbols.
+The edge gets a *derived* literal (``_ImpliedRelayout``): true iff the source is
+resident and the edge neither matches nor reads the copied-out full buffer, and
+then only under one of the menu's pairs whose copy fits in LX. The gate thus
+becomes "slicing match, or a relayout". The literal owns an optional rectangle
+at the consumer's tick, as tall as the destination span of the consumer's
+chosen division, in the same 2D no-overlap, and gates the price, which the
+objective adds next to the cost expression. Consumers do not share a copy.
+Under the fallback objective a shuffle is unpriced and would look free, so
+every relayout literal is pinned false there.
 
 The same model also serves plain :class:`LifetimeBoundBuffer`s via
 ``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
@@ -95,9 +101,8 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -125,8 +130,12 @@ else:
         cp_model = None
         _CP_MODEL_IMPORT_ERROR = str(exc)
 
-from torch_spyre._inductor.scratchpad.cpsat_expr_printer import cost_expr_to_cpsat
-from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
+from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+from torch_spyre._inductor.scratchpad.lx_relayout import (
+    ChosenRelayout,
+    RelayoutEdge,
+    RelayoutMenu,
+)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
@@ -135,7 +144,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
     BufferType,
     _check_in_place_relationships,
-    relayout_edge_symbol,
 )
 from torch_spyre._inductor import config, timing_recorder
 
@@ -184,24 +192,64 @@ class _ImpliedRelayout:
 
     ``lit`` holds iff the source is resident and the edge neither matches nor
     reads the source's copied-out full buffer (``constrain_residency`` posts
-    both directions); while it holds, the division pair is one of
-    ``candidates``. The copy lives for the consumer's tick only
-    (``[write_slot(tick), end_slot(tick + 1))``), at ``offset``, as tall as
-    ``height``, the destination span in alignment units of the consumer's
-    chosen division."""
+    both directions); while it holds, the division pair is one of ``pairs``:
+    the menu's pairs that do not match and whose copy fits. The copy lives for
+    the consumer's tick only (``[write_slot(tick), end_slot(tick + 1))``), at
+    ``offset``, as tall as ``height``, the destination span in alignment units
+    of the consumer's chosen division. ``priced`` says whether the objective
+    charges ``menu.price`` on the literal; an edge it could not lower is pinned
+    off instead."""
 
     name: str
     parent: str
     consumer: str
-    candidates: tuple[Any, ...]
+    menu: RelayoutMenu
+    pairs: tuple[tuple[int, int], ...]
     lit: Any
     offset: Any
     height: Any
     tick: int
+    priced: bool = False
 
     @property
     def x_span(self) -> tuple[int, int]:
         return _Slots.write_slot(self.tick), _Slots.end_slot(self.tick + 1)
+
+
+@dataclass(frozen=True)
+class _RelayoutOutcome:
+    """What a solve decided about one implied relayout edge: the divisions its
+    two ends chose and whether the copy fired. Its report, with a price for
+    every offered pair, is evaluated only on request (the cost dump); a sympy
+    evaluation per pair after every solve would cost more than the solve."""
+
+    parent: str
+    consumer: str
+    menu: RelayoutMenu
+    pairs: tuple[tuple[int, int], ...]
+    chosen: tuple[int, int]
+    fired: bool
+
+    def value_ns(self) -> Optional[float]:
+        """The price at the chosen pair when the copy fired, else ``None``."""
+        return self.menu.price_ns(*self.chosen) if self.fired else None
+
+    def report(self) -> dict:
+        return {
+            "source": self.parent,
+            "consumer": self.consumer,
+            "expr": sympy.srepr(self.menu.price),
+            "value_ns": self.value_ns(),
+            "fired": self.fired,
+            "pairs": [
+                {
+                    "source_division": a,
+                    "consumer_division": b,
+                    "cost_ns": self.menu.price_ns(a, b),
+                }
+                for a, b in self.pairs
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -260,18 +308,60 @@ class _Slots:
         return max(_Slots.end_slot(sb.end_time) for sb in tensors.values()) + 2
 
 
-def _gate_divisions(model, compatible, src_div, dst_div, enforce_lit) -> None:
-    """Enforce, when ``enforce_lit`` is true, that ``(src_div, dst_div)`` is
-    one of the ``compatible`` (i, j) pairs. With no compatible pairs the
-    relation is unsatisfiable, so ``enforce_lit`` is forced false."""
+def _require(model, when: Sequence[Any], options: Sequence[Any]) -> None:
+    """The rule "if every literal of ``when`` holds, one of ``options`` holds".
+
+    With no options the rule says ``when`` can never hold together, so "if A
+    then not B" is ``_require(model, [A, B], [])`` and "if A then C, D or E" is
+    ``_require(model, [A], [C, D, E])``. Literals are CP-SAT Booleans; an end
+    that is fixed contributes no literal (see ``division_terms``)."""
+    if options:
+        model.add_bool_or(options).only_enforce_if(list(when))
+    elif when:
+        model.add_bool_or([lit.Not() for lit in when])
+    else:
+        raise ValueError("an unconditional rule with no option is infeasible")
+
+
+def _gate_side(model, enforce_lit, this, other, allowed: Mapping[int, list[int]]):
+    """For each division ``k`` of ``this``: if ``enforce_lit`` holds and
+    ``this`` chose ``k``, ``other`` chose one of ``allowed[k]``."""
+    for k in range(len(this.buffer.core_divisions)):
+        options: list[Any] = []
+        for o in allowed.get(k, ()):
+            terms = other.division_terms(o)
+            if terms is None:
+                continue
+            if not terms:
+                # ``other`` has one division and it is allowed: nothing to say.
+                break
+            options.extend(terms)
+        else:
+            _require(model, [enforce_lit, *this.division_terms(k)], options)
+
+
+def _gate_divisions(model, compatible, src, dst, enforce_lit) -> None:
+    """Enforce, when ``enforce_lit`` is true, that the divisions ``src`` and
+    ``dst`` chose are one of the ``compatible`` (i, j) pairs. With no
+    compatible pairs the relation is unsatisfiable, so ``enforce_lit`` is
+    forced false.
+
+    The relation is posted as clauses over the division literals, one per
+    division of each end: "if enforced and ``src`` chose i, ``dst`` chose one
+    of the j paired with i", and the same from ``dst``'s side. One side alone
+    is exact under the exactly-one choice; the other lets propagation run
+    from either end. A table constraint over the two indices says the same,
+    but presolve expands it into its own indicators."""
     if not compatible:
-        model.Add(enforce_lit == 0)
+        model.add(enforce_lit == 0)
         return
-    # Let CP-SAT encode the relation as a table, instead of introducing a
-    # Boolean and two implications for every compatible pair on every edge.
-    model.add_allowed_assignments([src_div, dst_div], compatible).only_enforce_if(
-        enforce_lit
-    )
+    by_src: dict[int, list[int]] = {}
+    by_dst: dict[int, list[int]] = {}
+    for i, j in compatible:
+        by_src.setdefault(i, []).append(j)
+        by_dst.setdefault(j, []).append(i)
+    _gate_side(model, enforce_lit, src, dst, by_src)
+    _gate_side(model, enforce_lit, dst, src, by_dst)
 
 
 def _implied_relayouts(
@@ -496,8 +586,17 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             }
             true, false = m.new_constant(1), m.new_constant(0)
             self.division_is = lambda i: true if i == 0 else false
+            self.division_lits = None
             return
-        self.division = m.new_int_var(0, len(b.core_divisions) - 1, f"div_{b.name}")
+        n = len(b.core_divisions)
+        self.division = m.new_int_var(0, n - 1, f"div_{b.name}")
+        # One literal per division, made up front: rules over divisions are
+        # clauses over these (``_require``), and a price per division pair is a
+        # bound enforced on two of them. ``division`` stays, channelled to the
+        # literals, for the element lookups below.
+        self.division_lits = [m.new_bool_var(f"div_{b.name}_is_{k}") for k in range(n)]
+        m.add_map_domain(self.division, self.division_lits)
+        m.add_exactly_one(self.division_lits)
         self.eff_size = m.new_int_var(0, max(per_core), f"eff_size_{b.name}")
         self.core_cost = m.new_int_var(0, max(core_cost), f"core_cost_{b.name}")
         self.cores = m.new_int_var(min(cores_used), max(cores_used), f"occ_{b.name}")
@@ -535,14 +634,16 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         m.add_element(self.division, cores_used, self.cores)
         m.add_element(self.division, core_cost, self.core_cost)
 
-        self.division_is = cache(self._division_is)
+        self.division_is = self.division_lits.__getitem__
 
-    def _division_is(self, i: int) -> Any:
-        """The literal ``division == i`` (both directions enforced)."""
-        lit = self.model.new_bool_var(f"div_{self.name}_is_{i}")
-        self.model.add(self.division == i).only_enforce_if(lit)
-        self.model.add(self.division != i).only_enforce_if(lit.Not())
-        return lit
+    def division_terms(self, k: int) -> Optional[list[Any]]:
+        """The literals that together say this buffer chose division ``k``:
+        none when ``k`` is its only division, ``None`` when ``k`` is not one of
+        its divisions. A rule enforced on these needs no case for a fixed
+        end."""
+        if not 0 <= k < len(self.buffer.core_divisions):
+            return None
+        return [] if self.division_lits is None else [self.division_lits[k]]
 
     @property
     def parents(self) -> list[str]:
@@ -583,14 +684,10 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             # demand on the tile (``via_full``; None when it cannot be tiled).
             exempt = self.via_full.get(child)
             if implied is None and exempt is None:
-                _gate_divisions(
-                    model, compatible, self.division, child_w.division, self.in_buffer
-                )
+                _gate_divisions(model, compatible, self, child_w, self.in_buffer)
                 continue
             match_lit = model.new_bool_var(f"match_{self.name}__{child}")
-            _gate_divisions(
-                model, compatible, self.division, child_w.division, match_lit
-            )
+            _gate_divisions(model, compatible, self, child_w, match_lit)
             ways = [match_lit]
             if implied is not None:
                 ways.append(implied.lit)
@@ -611,8 +708,8 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         _gate_divisions(
             model,
             self.match_pairs(parent.name),
-            parent.division,
-            self.division,
+            parent,
+            self,
             edge,
         )
 
@@ -639,10 +736,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         return False
 
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return True
-
-    @classmethod
     def generates_divisions(cls) -> bool:
         return False
 
@@ -665,7 +758,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         alignment: int = 128,
         time_limit_seconds: Optional[float] = None,
         bottom_justify: bool = True,
+        *,
+        relayout_edges: Sequence[RelayoutEdge] = (),
     ) -> None:
+        """``relayout_edges`` are the read edges this solve may relayout, as
+        the allocator found them before any division was chosen; the model
+        decides which fire (see the module docstring). Empty for a solve that
+        decides none."""
         if cp_model is None:
             raise ImportError(
                 "The 'cpsat' layout solver requires the 'ortools' package, which "
@@ -689,6 +788,40 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             else time_limit_seconds
         )
         self._bottom_justify = bottom_justify
+        self._relayout_edges = tuple(relayout_edges)
+        # What the last solve decided about relayouts: the fired ones by
+        # (source, consumer), in bytes, and one report entry per edge the model
+        # offered (``relayout_report``).
+        self._chosen_relayouts: dict[tuple[str, str], ChosenRelayout] = {}
+        self._relayout_outcomes: list[_RelayoutOutcome] = []
+
+    @property
+    def chosen_relayouts(self) -> Mapping[tuple[str, str], ChosenRelayout]:
+        """The relayouts the last solve fired, by (source, consumer), placed in
+        bytes. Empty before a solve and for one that fired none."""
+        return dict(self._chosen_relayouts)
+
+    def relayout_report(self) -> list[dict]:
+        """One entry per read edge the last solve could relayout, fired or not,
+        for the cost dump: ``source``, ``consumer``, ``expr`` (the price, as
+        ``sympy.srepr``), ``value_ns`` (the price at the chosen pair, ``None``
+        when the edge did not fire or its divisions are not one of its pairs),
+        ``fired``, and ``pairs``, each offered pair's ``source_division``,
+        ``consumer_division`` and ``cost_ns``."""
+        return [outcome.report() for outcome in self._relayout_outcomes]
+
+    def off_expression_ns(self) -> dict[str, float]:
+        """The fired relayouts' prices, which the objective adds outside
+        ``cost_expr``."""
+        if not self._relayout_outcomes:
+            return {}
+        return {
+            "relayouts": sum(
+                cast(float, outcome.value_ns())
+                for outcome in self._relayout_outcomes
+                if outcome.fired
+            )
+        }
 
     def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
         """Place buffers on their already-fixed core divisions (placement-only).
@@ -732,11 +865,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         placement-only wrapper, whose footprint is ``size`` as given."""
         units = ceil_div(buffer.size, self.alignment)
         if isinstance(buffer, CoreDivisionBuffer) and buffer.core_divisions:
-            # A fresh ``chosen_relayouts``: a shallow copy would share the
-            # caller's dict, so the solve would write into it and keep entries
-            # from before.
             return _CoreDivisionBufferWithCpVars(
-                buffer=replace(buffer, size=units, chosen_relayouts={}),
+                buffer=replace(buffer, size=units),
                 capacity_units=self._capacity_units,
                 model=model,
             )
@@ -767,6 +897,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # model (they must stay available for slicing matching and in-place
         # chains) but pin them non-resident below, so we only need the reasons.
         forced_reasons = dict(self.record_exclusions())
+        self._chosen_relayouts = {}
+        self._relayout_outcomes = []
 
         model = cp_model.CpModel()
         # Solve on copies so we never mutate the caller's buffers.
@@ -791,10 +923,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
             if isinstance(b, CoreDivisionBuffer) and isinstance(sb, CoreDivisionBuffer):
                 b.chosen_division = sb.chosen_division
-                b.chosen_relayouts = {
-                    parent: chosen.scaled(self.alignment)
-                    for parent, chosen in sb.chosen_relayouts.items()
-                }
         return list(buffers)
 
     # ------------------------------------------------------------------
@@ -847,14 +975,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         buffer_map = {}
         for t in tensors.values():
             sym_map[t.buffer.sym_is_lx.name] = t.in_buffer
-            for implied in t.implied_reads.values():
-                symbol = relayout_edge_symbol(implied.parent, implied.consumer)
-                sym_map[symbol.name] = implied.lit
             if not isinstance(t, _CoreDivisionBufferWithCpVars):
                 continue
             # The division index itself, and the wrapper behind it for the
-            # KroneckerDelta lowering (a table over candidates, e.g. the
-            # relayout price, selects by identity rather than by split shape).
+            # KroneckerDelta lowering (a table over candidates selects by
+            # identity rather than by split shape).
             sym_map[t.buffer.sym_division.name] = t.division
             sym_map[f"_division_of_{t.buffer.sym_division.name}"] = t
 
@@ -874,7 +999,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 buffer_map[symbol.name] = (t, t.cp_tile_counts_raw[key])
 
         try:
-            cp_cost = cost_expr_to_cpsat(model, sym_map, buffer_map, cost_expr)
+            printer = _SympyExprToCpSat(model, sym_map, buffer_map)
+            cp_cost = printer.convert(cost_expr) + self._relayout_prices(
+                model, printer, tensors
+            )
             if not isinstance(cp_cost, (int, float)):
                 # if the cost is non-constant, we minimize it
                 # if the cost is constant, we use any solution
@@ -910,6 +1038,39 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "objective_used": False,
             }
             return None
+
+    @staticmethod
+    def _relayout_prices(
+        model: "cp_model.CpModel",
+        printer: _SympyExprToCpSat,
+        tensors: dict[str, _LifetimeBufferWithCpVars],
+    ) -> Any:
+        """The objective's relayout term: each implied edge's price
+        (``RelayoutMenu.price``, over the two ends' split variables), charged
+        while its literal holds.
+
+        The price is lowered as written, not through the cost expression's
+        rewrites: its nonlinear parts are already per-division functions
+        (``_print_AppliedUndef`` tables), its branch a comparison of two of
+        them, and the rest one product. An edge whose price does not lower
+        cannot be charged, and an uncharged copy would look free, so that edge
+        is pinned off and the rest of the objective stands."""
+        total: Any = 0
+        for implied in _implied_relayouts(tensors):
+            try:
+                total = total + printer.gated(implied.lit, implied.menu.price)
+            except (NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "[CP-SAT layout solver] relayout %s -> %s: price does not "
+                    "lower (%s); the edge cannot relayout",
+                    implied.parent,
+                    implied.consumer,
+                    exc,
+                )
+                model.add(implied.lit == 0)
+                continue
+            implied.priced = True
+        return total
 
     def _add_tiling(
         self,
@@ -1008,9 +1169,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 model.add(groups.group[name] == groups.group[child]).only_enforce_if(
                     d.negated()
                 )
-                _gate_divisions(
-                    model, pairs, sb.division, divided[child].division, d.negated()
-                )
+                _gate_divisions(model, pairs, sb, divided[child], d.negated())
                 diffs.append(d)
                 # An untiled producer's group id also differs from its
                 # consumer's, but there is no full buffer then: the consumer
@@ -1571,73 +1730,79 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         model: "cp_model.CpModel",
         bufs: dict[str, _LifetimeBufferWithCpVars],
     ) -> None:
-        """One :class:`_ImpliedRelayout` per read edge whose two ends choose a
-        division in this solve and which has a priced pair whose copy fits:
-        its literal gated on those pairs, and the copy's offset and height.
-        ``constrain_residency`` defines the literal, ``_add_no_overlap_2d``
-        places its rectangle and the objective prices it
-        (``EdgeRelayoutCharge``).
+        """One :class:`_ImpliedRelayout` per relayout edge whose two ends choose
+        a division in this solve and whose menu has a pair that does not match
+        and whose copy fits: its literal gated on those pairs, and the copy's
+        offset and height. ``constrain_residency`` defines the literal,
+        ``_add_no_overlap_2d`` places its rectangle and the objective prices it
+        (``_relayout_prices``).
 
         The copy's height is the destination span over the destination's
-        cores, rounded up to alignment units, then per core."""
+        cores, rounded up to alignment units, then per core. A pair whose copy
+        is taller than LX is not offered: the edge cannot fire under it."""
         M = self._capacity_units
-        for child_w in bufs.values():
-            if not isinstance(child_w, _CoreDivisionBufferWithCpVars):
+        for edge in self._relayout_edges:
+            source_w = bufs.get(edge.parent)
+            child_w = bufs.get(edge.consumer)
+            if not isinstance(source_w, _CoreDivisionBufferWithCpVars) or not (
+                isinstance(child_w, _CoreDivisionBufferWithCpVars)
+            ):
                 continue
             consumer = child_w.buffer
-            for parent, candidates in sorted(consumer.cd_parent_relayouts.items()):
-                source_w = bufs.get(parent)
-                if not isinstance(source_w, _CoreDivisionBufferWithCpVars):
+            menu = edge.menu(source_w.buffer, consumer)
+            if menu is None:
+                continue
+            # A pair that also matches is read directly, never copied.
+            matches = set(consumer.cd_parent_matches.get(edge.parent, ()))
+            height_of: dict[int, int] = {}
+            pairs = []
+            for pair, c in sorted(menu.candidates.items()):
+                if pair in matches:
                     continue
-                # A pair that also matches is read directly, never copied.
-                matches = set(consumer.cd_parent_matches.get(parent, ()))
-                height_of: dict[int, int] = {}
-                kept = []
-                for c in candidates:
-                    if (c.source_division, c.consumer_division) in matches:
-                        continue
-                    cores = c.destination_num_cores
-                    units = ceil_div(
-                        ceil_div(c.destination_footprint_bytes * cores, self.alignment),
-                        cores,
-                    )
-                    if units > M:
-                        continue
-                    kept.append(c)
-                    height_of[c.consumer_division] = max(
-                        units, height_of.get(c.consumer_division, 0)
-                    )
-                if not kept:
+                cores = c.destination_num_cores
+                units = ceil_div(
+                    ceil_div(c.destination_footprint_bytes * cores, self.alignment),
+                    cores,
+                )
+                if units > M:
                     continue
-                name = f"implied_relayout:{parent}:{consumer.name}"
-                lit = model.new_bool_var(f"relayout_{parent}__{consumer.name}")
-                _gate_divisions(
-                    model,
-                    sorted({(c.source_division, c.consumer_division) for c in kept}),
-                    source_w.division,
-                    child_w.division,
-                    lit,
+                pairs.append(pair)
+                height_of[c.consumer_division] = max(
+                    units, height_of.get(c.consumer_division, 0)
                 )
-                heights = [
-                    height_of.get(j, 0) for j in range(len(consumer.core_divisions))
-                ]
-                if len(heights) == 1:
-                    height: Any = heights[0]
-                else:
-                    height = model.new_int_var(0, max(heights), f"height_{name}")
-                    model.add_element(child_w.division, heights, height)
-                offset = model.new_int_var(0, max(0, M - 1), f"off_{name}")
-                model.add(offset + height <= M).only_enforce_if(lit)
-                child_w.implied_reads[parent] = _ImpliedRelayout(
-                    name=name,
-                    parent=parent,
-                    consumer=consumer.name,
-                    candidates=tuple(kept),
-                    lit=lit,
-                    offset=offset,
-                    height=height,
-                    tick=consumer.start_time,
+            if not pairs:
+                continue
+            name = f"implied_relayout:{edge.parent}:{consumer.name}"
+            lit = model.new_bool_var(f"relayout_{edge.parent}__{consumer.name}")
+            _gate_divisions(model, pairs, source_w, child_w, lit)
+            heights = [height_of.get(j, 0) for j in range(len(consumer.core_divisions))]
+            if len(heights) == 1:
+                height: Any = heights[0]
+            else:
+                # A sum over the one-hot division literals, not an element
+                # lookup on the index.
+                height = model.new_int_var(0, max(heights), f"height_{name}")
+                model.add(
+                    height
+                    == sum(
+                        h * lit_j
+                        for h, lit_j in zip(heights, child_w.division_lits)
+                        if h
+                    )
                 )
+            offset = model.new_int_var(0, max(0, M - 1), f"off_{name}")
+            model.add(offset + height <= M).only_enforce_if(lit)
+            child_w.implied_reads[edge.parent] = _ImpliedRelayout(
+                name=name,
+                parent=edge.parent,
+                consumer=consumer.name,
+                menu=menu,
+                pairs=tuple(pairs),
+                lit=lit,
+                offset=offset,
+                height=height,
+                tick=consumer.start_time,
+            )
 
     def _add_inplace_relaxation(
         self,
@@ -1966,24 +2131,34 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         # Implied relayouts: the edge's literal says the plan relayouts it, the
         # two chosen divisions say which pair, and the edge's own rectangle
-        # holds the copy.
-        for name, sb in bufs.items():
-            for source_name, implied in sb.implied_reads.items():
-                if not solver.BooleanValue(implied.lit):
-                    continue
-                assert source_name not in spilled, (
-                    f"{name} relayouts {source_name}, which is spilled"
+        # holds the copy. Every modelled edge is reported, fired or not.
+        for implied in _implied_relayouts(bufs):
+            fired = solver.BooleanValue(implied.lit)
+            i = solver.Value(bufs[implied.parent].division)
+            j = solver.Value(bufs[implied.consumer].division)
+            if fired:
+                assert implied.parent not in spilled, (
+                    f"{implied.consumer} relayouts {implied.parent}, which is spilled"
                 )
-                i = solver.Value(bufs[source_name].division)
-                j = solver.Value(sb.division)
-                (candidate,) = [
-                    c
-                    for c in implied.candidates
-                    if c.source_division == i and c.consumer_division == j
-                ]
-                sb.buffer.chosen_relayouts[source_name] = ChosenRelayout(
-                    candidate, offsets[implied.name]
+                assert (i, j) in implied.pairs, (
+                    f"relayout {implied.parent} -> {implied.consumer} fired "
+                    f"under ({i}, {j}), which is not one of its pairs"
                 )
+                self._chosen_relayouts[implied.parent, implied.consumer] = (
+                    ChosenRelayout(
+                        implied.menu.candidates[i, j], offsets[implied.name]
+                    ).scaled(self.alignment)
+                )
+            self._relayout_outcomes.append(
+                _RelayoutOutcome(
+                    parent=implied.parent,
+                    consumer=implied.consumer,
+                    menu=implied.menu,
+                    pairs=implied.pairs,
+                    chosen=(i, j),
+                    fired=fired,
+                )
+            )
         return by_name
 
     @staticmethod

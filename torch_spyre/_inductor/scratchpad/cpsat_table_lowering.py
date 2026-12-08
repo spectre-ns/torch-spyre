@@ -32,20 +32,19 @@ works out which entry of a table applies: ``value == values[index]``. Three laye
 A sum stays linear, so no table crosses two of its terms. A product of several
 operands is gated by one that reads a boolean literal only and is 0 at one of its
 values: its rest is the product with the literal at the other, so no table reads the
-literal, and it is a switch on the literal whose values are 0 and 1. A relayout
-charge is gated by its literal too. Any other product that divides is one table,
-divided once. Any other product is a switch on one of its operands where that has
-fewer entries than its one table, so no table crosses that factor and the rest. Any
-other node is a table, and a parent that reads a sum or a switch as a list reads the
-node's table, which the printer makes from the node's operands' tables
-(TableLowering.table). A table is over the node's inputs or over its operands'
-positions, each ranked to its distinct values, whichever has fewer entries (rule 3),
-the other where that one's list is not finite, and is refused when neither fits the
-cap. Its list is the node computed from its operands' tables as lambdify computes it
-(lambdify_value): a product and a power by their structure, any other class by the
-numpy core's function of it (``cost_expr_numpy.py``, which the CP-SAT printer
-evaluates its candidates with); a class the core has no function for is refused.
-Nothing imports the module yet.
+literal, and it is a switch on the literal whose values are 0 and 1. Any other
+product that divides is one table, divided once. Any other product is a switch on
+one of its operands where that has fewer entries than its one table, so no table
+crosses that factor and the rest. Any other node is a table, and a parent that reads
+a sum or a switch as a list reads the node's table, which the printer makes from the
+node's operands' tables (TableLowering.table). A table is over the node's inputs or
+over its operands' positions, each ranked to its distinct values, whichever has
+fewer entries (rule 3), the other where that one's list is not finite, and is
+refused when neither fits the cap. Its list is the node computed from its operands'
+tables as lambdify computes it (lambdify_value): a product and a power by their
+structure, any other class by the numpy core's function of it
+(``cost_expr_numpy.py``, which the CP-SAT printer evaluates its candidates with); a
+class the core has no function for is refused. Nothing imports the module yet.
 """
 
 from __future__ import annotations
@@ -836,18 +835,6 @@ class TableLowering(Printer):
         rest = self._print(sympy.Mul(*(o for o in operands if o != factor)))
         positions = tuple(self._inputs(expr))
         return _switch(tuple(values.tolist()), index, rest, positions, self.cap)
-
-    def _print_EdgeRelayoutCharge(
-        self, expr: sympy.Function
-    ) -> AbstractRealization | None:
-        """EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
-        *prices), is_relayout times the price table over the two divisions,
-        gated (_gated) as that product, one list on the pair. Declined where
-        is_relayout reads no variable or is no gate."""
-        is_relayout, *others = expr.args
-        if not is_relayout.free_symbols:
-            return None
-        return self._gated(expr, [is_relayout, expr.func(sympy.S.One, *others)])
 
     def emptyPrinter(self, expr: sympy.Basic) -> None:
         """Any other node is declined. sympy's own returns str(expr)."""
