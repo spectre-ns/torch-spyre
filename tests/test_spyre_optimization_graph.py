@@ -39,3 +39,12 @@ def test_a_split_over_axes_keeps_the_factors_above_one_in_axis_order():
     assert split == WorkSplit(((rows, 4), (depth, 2)))
     assert split.by_symbol() == {rows.symbol: 4, depth.symbol: 2}
     assert WorkSplit.over((rows,), {}) == WorkSplit()
+
+
+def test_tile_spec_is_defined_once_in_the_graph_layer():
+    from torch_spyre._inductor.scratchpad import plan_solver
+    from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
+
+    assert not hasattr(plan_solver, "TileAxis")
+    assert isinstance(plan_solver.CoreDivision().tiling, TileSpec)
+    assert TileSpec((TileAxis(0, 2), TileAxis(1, 4))).tile_count == 8
