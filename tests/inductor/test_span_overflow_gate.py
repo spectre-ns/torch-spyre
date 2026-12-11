@@ -467,8 +467,8 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
     on = {"ignore_span_overflow_hints": False, "lx_planning": True}
     cases = [  # (config changes, ortools present, expected)
         ({"layout_solver": "cpsat"}, True, True),
-        # Without ortools this builds the exhaustive search, which takes no menus.
-        ({"layout_solver": "cpsat", "allow_exhaustive_search": True}, False, False),
+        # Without ortools "cpsat" is served by the annealer, which takes no menus.
+        ({"layout_solver": "cpsat"}, False, False),
         ({"layout_solver": "simulated_annealing"}, True, False),
         ({"layout_solver": "cpsat", "ignore_span_overflow_hints": True}, True, False),
         ({"layout_solver": "cpsat", "lx_planning": False}, True, False),
