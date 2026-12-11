@@ -56,6 +56,9 @@ from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
     handoff_child_start,
     handoff_parent_end,
 )
+from torch_spyre._inductor.scratchpad.sog.keep_pre_solve import (
+    keep_pre_solve_decisions,
+)
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
 from torch_spyre._inductor.scratchpad.sog.division_inputs import (
     core_division,
@@ -525,6 +528,7 @@ class ScratchpadAllocator:
                     self._relayout_pricing(),
                 ),
                 menus=self._division_menus(span_overflow_menus),
+                solve_sticks=config.lx_solve_sticks,
             )
 
     def _division_menus(
@@ -744,6 +748,8 @@ class ScratchpadAllocator:
         _assert_drain_division_pairs(
             self._optimization_graph, self._carry_ownership, buffers_by_name
         )
+        if config.lx_solve_sticks:
+            keep_pre_solve_decisions(self._optimization_graph)
         if self._planned is not None and self._planned.solution is not None:
             self._planned.family.read_back(
                 self._planned.solution, self._optimization_graph, graph
