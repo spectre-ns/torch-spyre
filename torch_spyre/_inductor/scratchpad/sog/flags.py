@@ -82,3 +82,8 @@ def common(a: _F | None, b: _F | None) -> _F | None:
     if a is None or b is None:
         return None
     return (a & b) or None
+
+
+def has(flags: _F | None, member: _F) -> bool:
+    """Whether ``flags`` holds ``member``; None holds nothing."""
+    return flags is not None and member in flags
