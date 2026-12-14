@@ -17,7 +17,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -46,6 +46,7 @@ from torch_spyre._inductor.pass_utils import (
     concretize_expr,
     indirect_access_subs_from_op,
     indirect_info_from_op,
+    is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
     origin_in_graph,
@@ -85,13 +86,19 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
     SolveError,
-    TileSpec,
     BufferType,
     RelayoutCopyBuffer,
-    TileAxis,
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.scratchpad.sog.builder import Builder
+from torch_spyre._inductor.scratchpad.sog.check import check_decisions
+from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, Hardware
+from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
+    read_back_allocation,
+)
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
@@ -138,10 +145,11 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreEmptyFallback
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
-    DEVICE_NAME,
     KEEP_BY_INDEX_OP,
     MASK_BY_INDEX_OP,
     POOL_OPS,
+    SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    SPYRE_LX_BYTES,
 )
 
 from torch_spyre._inductor import config, timing_recorder
@@ -225,12 +233,12 @@ logger = get_inductor_logger("scratchpad.allocator")
 # reintroducing the ownership mismatch of issue #3222 (Torch would read the new
 # name while the backend kept defaulting the old one).  These constants define
 # the fixed part of that contract.
-_LX_PHYSICAL_CAPACITY_BYTES = 2 << 20
+_LX_PHYSICAL_CAPACITY_BYTES = SPYRE_LX_BYTES
 _LX_PROGRAM_DEBUG_RESERVATION_BYTES = 64 << 10
 _LX_TRACKER_CAPACITY_BYTES = (
     _LX_PHYSICAL_CAPACITY_BYTES - _LX_PROGRAM_DEBUG_RESERVATION_BYTES
 )
-_LX_ALLOCATION_GRANULARITY_BYTES = 128
+_LX_ALLOCATION_GRANULARITY_BYTES = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 
 
 def _with_widening(
@@ -1248,6 +1256,8 @@ class ScratchpadAllocator:
     """
 
     _decides_lx_relayouts: bool = False
+    # Whether every op's work division is committed before the solve.
+    _division_is_fixed: bool = True
 
     def __init__(
         self,
@@ -1290,6 +1300,9 @@ class ScratchpadAllocator:
         self._validated_drain_plans: dict[str, DrainPlan] = {}
         # Staged matmul result -> its collective (first) and every later access.
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
+        # The graph and card of the plan being made, set by plan_allocation.
+        self._optimization_graph: SpyreOptimizationGraph | None = None
+        self._hardware: Hardware | None = None
 
     @staticmethod
     def _planned_lx_buffer_names(
@@ -1352,6 +1365,13 @@ class ScratchpadAllocator:
         # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
+        self._hardware = replace(
+            HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
+        )
+        with timing_recorder.stage("stage:Scratchpad:build_graph"):
+            self._optimization_graph = Builder(self._hardware).build(
+                graph, division_is_fixed=self._division_is_fixed
+            )
         buffers = self._prepare_buffers(
             graph,
             program=program,
@@ -2412,6 +2432,7 @@ class ScratchpadAllocator:
         - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
         to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
         is also inserted and the collective is made to read C."""
+        self._report_plan_violations(graph, buffers, accepted_lx_relayouts)
         outputs = set(graph.get_output_names())
         inputs = set(graph.graph_input_names)
 
@@ -2546,6 +2567,41 @@ class ScratchpadAllocator:
         # the original graph, and post-grad no-op elimination has already run.
         materialize_lx_relayouts(graph, accepted_lx_relayouts)
 
+    def _report_plan_violations(
+        self,
+        graph: GraphLowering,
+        buffers: Sequence[LifetimeBoundBuffer],
+        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
+    ) -> None:
+        """Read the plan onto the optimization graph and log what the check finds.
+        Nothing fails because of it."""
+        if self._optimization_graph is None or self._hardware is None:
+            return
+        with timing_recorder.stage("stage:Scratchpad:check_plan"):
+            read_back_allocation(
+                self._optimization_graph,
+                self._hardware,
+                graph,
+                buffers,
+                accepted_lx_relayouts,
+            )
+            violations = check_decisions(self._optimization_graph, self._hardware)
+        if not violations:
+            return
+        by_rule = Counter(violation.rule for violation in violations)
+        logger.warning(
+            "LX plan check found %d violations: %s",
+            len(violations),
+            ", ".join(f"{rule} x{count}" for rule, count in sorted(by_rule.items())),
+        )
+        for violation in violations:
+            logger.debug(
+                "LX plan check: %s on %s: %s",
+                violation.rule,
+                violation.subject,
+                violation.detail,
+            )
+
     def _set_one_allocation(
         self,
         buf: TensorBox | ComputedBuffer,
@@ -2579,19 +2635,6 @@ def _lx_planning_size() -> int:
 
     frontend_reservation = int(_LX_TRACKER_CAPACITY_BYTES * (1.0 - backend_fraction))
     return round_up_to_alignment(frontend_reservation, _LX_ALLOCATION_GRANULARITY_BYTES)
-
-
-def _is_cpu_host_buffer(op: Operation) -> bool:
-    """True for a ComputedBuffer that is not on the Spyre device.
-
-    CPU/host buffers participate in the joint division map (as producers or
-    consumers in the slicing-match) but never reside in LX and are never
-    re-sliced, so they keep their committed division.
-    """
-    if not isinstance(op, ComputedBuffer):
-        return False
-    layout = op.maybe_get_layout()
-    return layout is None or layout.device.type != DEVICE_NAME
 
 
 def _is_windowed_pool(op: Operation) -> bool:
@@ -2796,7 +2839,7 @@ class _DivisionPins:
         )
 
     def reason(self, op: Operation) -> Optional[str]:
-        if _is_cpu_host_buffer(op):
+        if is_cpu_host_buffer(op):
             return "cpu/host buffer"
         if op.name in self._offset_mutation_ops:
             return "offset mutation forward closure"
@@ -3671,6 +3714,8 @@ class _DivisionMap(NamedTuple):
 
 @_time_hooks
 class CoOptimizingAllocator(ScratchpadAllocator):
+    _division_is_fixed = False
+
     def __init__(
         self,
         layout_planning: type[CoreDivisionLayoutSolver],

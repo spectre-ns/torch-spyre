@@ -12,11 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
+import bisect
+import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import sympy
+
+from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.scratchpad.sog.flags import PortFact
+from torch_spyre._inductor.scratchpad.sog.steps import Step
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.sog.nodes import OpNode
 
 
 @dataclass(frozen=True)
@@ -58,7 +68,172 @@ class WorkSplit:
             )
         )
 
+    def factor(self, axis: Axis) -> int:
+        return next((factor for a, factor in self.factors if a == axis), 1)
+
     def by_symbol(self) -> dict[sympy.Symbol, int]:
         """The factor of each split axis, keyed by its iteration symbol: the form
         the work-division transport and the ownership commit read."""
         return {axis.symbol: factor for axis, factor in self.factors}
+
+    @property
+    def cores_used(self) -> int:
+        return math.prod(factor for _, factor in self.factors)
+
+
+@dataclass(eq=False, kw_only=True)
+class InPort:
+    """How one operand is read: its index expression and the tensor dim each axis
+    walks in it."""
+
+    name: str
+    operand: int
+    index: sympy.Expr
+    axis_map: dict[Axis, int] = field(default_factory=dict)
+    facts: PortFact | None = None
+    source: str | None = None  # the buffer the operand reads, None if it reads none
+    view: PerCoreView | None = None  # how the consumer slices what it reads
+    node: "OpNode | None" = None
+    edge: "DataEdge | None" = None
+
+
+@dataclass(eq=False, kw_only=True)
+class OutPort:
+    """How an op writes its output: its index expression and the tensor dim each
+    axis walks."""
+
+    axis_map: dict[Axis, int] = field(default_factory=dict)
+    facts: PortFact | None = None
+    index: sympy.Expr | None = None  # None for a node that writes no index
+    node: "OpNode | None" = None
+    edges: list["DataEdge"] = field(default_factory=list)
+
+
+def _position(step: Step) -> int:
+    assert step.position is not None, "a step on an edge needs its position"
+    return step.position
+
+
+@dataclass(eq=False, kw_only=True)
+class DataEdge:
+    """A value passing from one op's out port to another's in port, through steps."""
+
+    src: OutPort
+    dst: InPort
+    in_place: bool | None = None
+    steps: list[Step] = field(default_factory=list)
+
+    def step_after(self, entry: "OpNode | Step") -> Step | None:
+        """The step that reads ``entry``'s value on this edge: the first one for the
+        producer, the next one by position for a step; ``None`` when the consumer
+        reads it."""
+        ordered = sorted(self.steps, key=_position)
+        if isinstance(entry, Step):
+            ordered = ordered[ordered.index(entry) + 1 :]
+        return ordered[0] if ordered else None
+
+    def read_layout(self) -> FixedTiledLayout:
+        """The layout the consumer reads: the last step's, else the producer's."""
+        for step in reversed(sorted(self.steps, key=_position)):
+            if step.layout is not None:
+                return step.layout
+        assert self.src.node is not None and self.src.node.layout is not None
+        return self.src.node.layout
+
+    def read_view(self) -> PerCoreView | None:
+        """The view the consumer reads: the last step's, else the producer's."""
+        for step in reversed(sorted(self.steps, key=_position)):
+            if step.view is not None:
+                return step.view
+        assert self.src.node is not None
+        return self.src.node.view
+
+
+def _consumer(edge: DataEdge) -> "OpNode":
+    assert edge.dst.node is not None, "the consumer is not in a graph"
+    return edge.dst.node
+
+
+@dataclass(eq=False)
+class SpyreOptimizationGraph:
+    """The program the allocator plans over: op nodes in program order, joined by
+    data edges.
+
+    ``order`` holds the nodes and the pinned steps that were already ops, in program
+    order. ``cuts`` holds the positions in ``order`` where the solve cut a loop nest.
+    """
+
+    nodes: list["OpNode"] = field(default_factory=list)
+    order: list["OpNode | Step"] = field(default_factory=list)
+    data_edges: list[DataEdge] = field(default_factory=list)
+    cuts: set[int] = field(default_factory=set)
+    _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
+
+    def add(self, node: "OpNode") -> "OpNode":
+        self._place(node)
+        self.nodes.append(node)
+        out = node.out_port()
+        for port in (*node.in_ports(), *(() if out is None else (out,))):
+            port.node = node
+        return node
+
+    def add_pinned_step(self, step: Step) -> Step:
+        """Place a step that was already an op in the program."""
+        assert step.pinned, "only a pinned step was an op"
+        self._place(step)
+        return step
+
+    def connect(self, out: OutPort, in_port: InPort) -> DataEdge:
+        """Join an out port to the in port it feeds, keeping ``data_edges`` in
+        topological order."""
+        assert in_port.edge is None, "an in port has one edge"
+        edge = DataEdge(src=out, dst=in_port)
+        in_port.edge = edge
+        out.edges.append(edge)
+        bisect.insort(self.data_edges, edge, key=self._consumer_order)
+        return edge
+
+    def step(self, entry: "OpNode | Step") -> int:
+        """The entry's position in program order."""
+        return self._steps[entry]
+
+    def readers(self, entry: "OpNode | Step") -> list[tuple[DataEdge, "OpNode | Step"]]:
+        """Each edge that carries the entry's value, with what reads it there: the
+        first step after it that was an op, else the consumer."""
+        if isinstance(entry, Step):
+            edges: Iterable[DataEdge] = (
+                edge
+                for edge in self.data_edges
+                if any(step is entry for step in edge.steps)
+            )
+        else:
+            out = entry.out_port()
+            edges = () if out is None else out.edges
+        found: list[tuple[DataEdge, OpNode | Step]] = []
+        for edge in edges:
+            following = edge.step_after(entry)
+            while following is not None and not following.pinned:
+                following = edge.step_after(following)
+            found.append((edge, _consumer(edge) if following is None else following))
+        return found
+
+    def lifetime(self, entry: "OpNode | Step") -> tuple[int, int]:
+        """The program steps the entry's output is live over, first write to last
+        read, widened by its ``live_from`` and ``live_until``."""
+        assert getattr(entry, "writes_into", None) is None, (
+            "a node that writes into another has no lifetime of its own"
+        )
+        first = self.step(entry) if entry.live_from is None else entry.live_from
+        last = max(
+            (self.step(reader) for _, reader in self.readers(entry)), default=first
+        )
+        if entry.live_until is not None:
+            last = max(last, entry.live_until)
+        return first, last
+
+    def _place(self, entry: "OpNode | Step") -> None:
+        self._steps[entry] = len(self.order)
+        self.order.append(entry)
+
+    def _consumer_order(self, edge: DataEdge) -> tuple[int, int]:
+        return self.step(_consumer(edge)), _consumer(edge).in_ports().index(edge.dst)
