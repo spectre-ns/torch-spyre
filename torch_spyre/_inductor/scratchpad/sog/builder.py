@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from collections.abc import Iterable
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from torch._inductor.dependencies import MemoryDep
@@ -48,11 +47,16 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
     SpyreOptimizationGraph,
     WorkSplit,
 )
-from torch_spyre._inductor.scratchpad.sog.hardware import Hardware, OpFactory
+from torch_spyre._inductor.scratchpad.sog.hardware import (
+    Hardware,
+    OpFactory,
+    UnsupportedOp,
+)
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     InputNode,
     OpNode,
+    OpaqueNode,
     ScatterNode,
     iteration_axes,
     is_loop_carry_update,
@@ -62,7 +66,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
 )
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
-from torch_spyre._inductor.scratchpad.utils import counted_loop_lifetime_overrides
+from torch_spyre._inductor.scratchpad.utils import buffer_lifetimes
 from torch_spyre._inductor.work_division import (
     _has_span_floors,
     deferred_work_division,
@@ -186,6 +190,9 @@ class Builder:
     def __init__(self, hardware: Hardware) -> None:
         self.hardware = hardware
         self.ops = OpFactory(hardware)
+        # "name (IR class)" of each op of the last build that no node class
+        # matched.
+        self.unmatched: list[tuple[str, str]] = []
 
     def build(
         self, lowering: GraphLowering, *, division_is_fixed: bool = False
@@ -193,7 +200,10 @@ class Builder:
         """``division_is_fixed`` is the allocator's: a drain is planned only when the
         solve chooses the division."""
         with V.set_graph_handler(lowering):
-            return _Build(self, lowering, division_is_fixed).run()
+            state = _Build(self, lowering, division_is_fixed)
+            graph = state.run()
+        self.unmatched = state.unmatched
+        return graph
 
 
 class _Build:
@@ -217,6 +227,7 @@ class _Build:
         self.step_of: dict[str, Restickify] = {}
         self.restickify_source: dict[str, str] = {}
         self.depth_of: dict[str, int] = {}
+        self.unmatched: list[tuple[str, str]] = []
 
     def run(self) -> SpyreOptimizationGraph:
         self._add_inputs()
@@ -258,7 +269,12 @@ class _Build:
         return None if node.layout is None else stick_host_dim(node.layout)
 
     def _add_node(self, op: Operation) -> None:
-        node = self.factory.make(op)
+        try:
+            node = self.factory.make(op)
+        except UnsupportedOp:
+            # The rest of the graph is still planned: the op's output stays in HBM.
+            self.unmatched.append((op.get_name(), type(op).__name__))
+            node = OpaqueNode.from_ir(op, self.factory)
         node.loop_path = counted_loop_path(op)
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
@@ -392,29 +408,22 @@ class _Build:
 
     def _set_lifetimes(self) -> None:
         """Record where a lifetime is not first write to last read: a graph input
-        is live from its first read, and a counted loop holds a value that crosses
-        it for the loop's whole body."""
+        is live from its first read, and a loop holds a value that crosses it for
+        as long as :func:`buffer_lifetimes` says."""
         graph = self.graph
         entry_of: dict[str, OpNode | Step] = {**self.node_of, **self.step_of}
-        flat = SimpleNamespace(
-            operations=self.leaf_ops, graph_input_names=self.lowering.graph_input_names
-        )
-        starts, ends = counted_loop_lifetime_overrides(flat)
+        lifetimes = buffer_lifetimes(LoopProgram(self.lowering))
         position = [graph.step(entry_of[op.get_name()]) for op in self.leaf_ops]
         for node in graph.nodes:
             if isinstance(node, InputNode):
                 reads = [graph.step(r) for _, r in graph.readers(node)]
                 if reads:
                     node.live_from = min(reads)
-        for name, start in starts.items():
+        for name, (start, end) in lifetimes.items():
             entry = entry_of.get(name)
-            if entry is not None:
-                first = (
-                    graph.step(entry) if entry.live_from is None else entry.live_from
-                )
-                entry.live_from = min(first, position[start])
-        for name, end in ends.items():
-            entry = entry_of.get(name)
-            if entry is not None and end > 0:
-                last = position[min(end, len(position)) - 1]
-                entry.live_until = max(last, entry.live_until or 0)
+            if entry is None:
+                continue
+            first = graph.step(entry) if entry.live_from is None else entry.live_from
+            entry.live_from = min(first, position[start])
+            last = position[min(end, len(position)) - 1]
+            entry.live_until = max(last, entry.live_until or 0)

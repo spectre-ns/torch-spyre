@@ -92,7 +92,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     relayout_copy_name,
 )
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
-from torch_spyre._inductor.scratchpad.sog.check import check_decisions
+from torch_spyre._inductor.scratchpad.sog.check import Violation, check_decisions
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, Hardware
 from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
@@ -1303,6 +1303,7 @@ class ScratchpadAllocator:
         # The graph and card of the plan being made, set by plan_allocation.
         self._optimization_graph: SpyreOptimizationGraph | None = None
         self._hardware: Hardware | None = None
+        self._unmatched_ops: list[tuple[str, str]] = []
 
     @staticmethod
     def _planned_lx_buffer_names(
@@ -1369,9 +1370,11 @@ class ScratchpadAllocator:
             HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
         )
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
-            self._optimization_graph = Builder(self._hardware).build(
+            builder = Builder(self._hardware)
+            self._optimization_graph = builder.build(
                 graph, division_is_fixed=self._division_is_fixed
             )
+            self._unmatched_ops = builder.unmatched
         buffers = self._prepare_buffers(
             graph,
             program=program,
@@ -2573,8 +2576,8 @@ class ScratchpadAllocator:
         buffers: Sequence[LifetimeBoundBuffer],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
-        """Read the plan onto the optimization graph and log what the check finds.
-        Nothing fails because of it."""
+        """Read the plan onto the optimization graph and report what the check
+        finds, along with each op no node class matched."""
         if self._optimization_graph is None or self._hardware is None:
             return
         with timing_recorder.stage("stage:Scratchpad:check_plan"):
@@ -2585,22 +2588,12 @@ class ScratchpadAllocator:
                 buffers,
                 accepted_lx_relayouts,
             )
-            violations = check_decisions(self._optimization_graph, self._hardware)
-        if not violations:
-            return
-        by_rule = Counter(violation.rule for violation in violations)
-        logger.warning(
-            "LX plan check found %d violations: %s",
-            len(violations),
-            ", ".join(f"{rule} x{count}" for rule, count in sorted(by_rule.items())),
-        )
-        for violation in violations:
-            logger.debug(
-                "LX plan check: %s on %s: %s",
-                violation.rule,
-                violation.subject,
-                violation.detail,
-            )
+            violations = [
+                Violation("unmatched_op", name, f"no node class matches {kind}")
+                for name, kind in self._unmatched_ops
+            ]
+            violations += check_decisions(self._optimization_graph, self._hardware)
+        report_plan_violations(violations)
 
     def _set_one_allocation(
         self,
@@ -2615,6 +2608,26 @@ class ScratchpadAllocator:
         layout = buf.get_layout()
         layout.allocation["lx"] = address
         layout.lx_view = lx_view
+
+
+def report_plan_violations(violations: Sequence[Violation]) -> None:
+    """Log what the plan check found. Production does not fail on it; the test
+    suites replace this to fail the test."""
+    if not violations:
+        return
+    by_rule = Counter(violation.rule for violation in violations)
+    logger.warning(
+        "LX plan check found %d violations: %s",
+        len(violations),
+        ", ".join(f"{rule} x{count}" for rule, count in sorted(by_rule.items())),
+    )
+    for violation in violations:
+        logger.debug(
+            "LX plan check: %s on %s: %s",
+            violation.rule,
+            violation.subject,
+            violation.detail,
+        )
 
 
 def _lx_planning_size() -> int:
