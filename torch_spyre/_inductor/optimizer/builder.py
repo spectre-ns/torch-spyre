@@ -70,7 +70,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_coordinate_extents,
 )
 
-
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
 _WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
 
