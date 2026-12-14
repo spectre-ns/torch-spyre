@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -39,6 +38,7 @@ from torch_spyre._inductor.pass_utils import (
     try_device_coordinates,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.scratchpad.boundary_clones import validated_drain_plans
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, common, union
 from torch_spyre._inductor.scratchpad.sog.graph import (
     Axis,
@@ -77,9 +77,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_coordinate_extents,
 )
 
-if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.allocator import DrainPlan
-
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
 _WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
 
@@ -115,11 +112,12 @@ def reads_overlapping_window(layout: FixedTiledLayout, dep: MemoryDep) -> bool:
 
 
 def committed_work_split(
-    op: Operation, axes: tuple[Axis, ...], deferred: set[str]
+    op: Operation, axes: tuple[Axis, ...], deferred: set[str], division_is_fixed: bool
 ) -> WorkSplit | None:
-    """The division the work-division pass committed for ``op``; ``None`` while the
-    solve still owns it."""
-    if op.get_name() in deferred:
+    """The division the work-division pass committed for ``op``, pinned only where
+    the allocator keeps it (``division_is_fixed``); ``None`` where the solve decides
+    it, as for every op under co-optimization or while the op is deferred."""
+    if not division_is_fixed or op.get_name() in deferred:
         return None
     ownership = getattr(op, "iteration_space_ownership", None)
     slices = {} if ownership is None else ownership.work_slices
@@ -197,8 +195,8 @@ class Builder:
     def build(
         self, lowering: GraphLowering, *, division_is_fixed: bool = False
     ) -> SpyreOptimizationGraph:
-        """``division_is_fixed`` is the allocator's: a drain is planned only when the
-        solve chooses the division."""
+        """``division_is_fixed`` is the allocator's: the committed work divisions are
+        pinned, and a drain is planned only when the solve chooses the division."""
         with V.set_graph_handler(lowering):
             state = _Build(self, lowering, division_is_fixed)
             graph = state.run()
@@ -214,7 +212,7 @@ class _Build:
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
-        self.graph = SpyreOptimizationGraph()
+        self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
@@ -278,7 +276,9 @@ class _Build:
         node.loop_path = counted_loop_path(op)
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
-            node.work_split = committed_work_split(op, node.axes, self.deferred)
+            node.work_split = committed_work_split(
+                op, node.axes, self.deferred, self.division_is_fixed
+            )
             node.split_domain = split_domain(op, node.axes)
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
@@ -300,7 +300,9 @@ class _Build:
             write_stick_axis=stick_axis(op, _write(op), by_symbol),
             name=op.get_name(),
             axes=axes,
-            work_split=committed_work_split(op, axes, self.deferred),
+            work_split=committed_work_split(
+                op, axes, self.deferred, self.division_is_fixed
+            ),
             split_domain=split_domain(op, axes),
             pinned=True,
             position=depth,
@@ -390,9 +392,7 @@ class _Build:
         )
 
     def _set_deferred_writes(self) -> None:
-        from torch_spyre._inductor.scratchpad.allocator import validated_drain_plans
-
-        plans: dict[str, DrainPlan] = validated_drain_plans(
+        plans = validated_drain_plans(
             self.lowering,
             division_is_fixed=self.division_is_fixed,
             program=LoopProgram(self.lowering),

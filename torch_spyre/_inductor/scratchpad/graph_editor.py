@@ -15,6 +15,7 @@
 from collections.abc import Sequence
 from typing import Any
 
+import sympy
 from torch.fx import Node
 from torch.fx.graph import Graph
 from torch._inductor.dependencies import MemoryDep
@@ -55,6 +56,7 @@ from torch_spyre._inductor.loop_node import (
     top_level_entry,
 )
 from torch_spyre._inductor.pass_utils import origin_in_graph, inner_fn_fields
+from torch_spyre._inductor.work_division import divide_deferred_ops
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -155,6 +157,32 @@ class GraphEditor:
             return True
         else:
             return False
+
+    def commit_division(self, op: Operation, splits: dict[sympy.Symbol, int]) -> None:
+        """Give ``op`` the work division ``splits``, in the default core order."""
+        commit_iteration_space_ownership(op, splits)
+
+    def divide_deferred_ops(self) -> None:
+        """Divide the ops whose work division was left to the solve and no decision
+        reached."""
+        divide_deferred_ops(self.lowering)
+
+    def set_allocation(
+        self,
+        buffer: TensorBox | ComputedBuffer,
+        address: int,
+        lx_view: PerCoreView | None,
+    ) -> None:
+        """Place the buffer in LX at ``address``, sliced across cores as
+        ``lx_view``."""
+        if lx_view is None:
+            raise RuntimeError(
+                f"LX placement for {buffer.get_name()} has no accepted physical "
+                "ownership"
+            )
+        layout = buffer.get_layout()
+        layout.allocation["lx"] = address
+        layout.lx_view = lx_view
 
     def change_graph_output(
         self, old: ComputedBuffer | TensorBox, new: ComputedBuffer | TensorBox

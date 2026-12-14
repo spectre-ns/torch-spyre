@@ -58,19 +58,21 @@ from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _spec_within_read_distance,
-    commit_lx_views,
     select_allocator,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
-    CoreDivisionBuffer,
-    RelayoutCopyBuffer,
-    relayout_copy_name,
+from torch_spyre._inductor.scratchpad.sog.apply_plan import _write_views
+from torch_spyre._inductor.scratchpad.sog.graph import (
+    InPort,
+    OutPort,
+    SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.scratchpad.sog import read_back_allocation
+from torch_spyre._inductor.scratchpad.sog.nodes import ComputeNode, OpaqueNode
+from torch_spyre._inductor.scratchpad.sog.steps import Relayout
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
@@ -619,7 +621,7 @@ class AutomatedCoarseTilingTests(
 
         The ``auto``/``explicit_auto`` combos were ``@expected_unimplemented``
         while the solver-driven tile search was unbuilt, and briefly
-        ``@expected_lx_ownership_gap`` while commit_divisions dropped the
+        ``@expected_lx_ownership_gap`` while the old commit_divisions dropped the
         division the solve had chosen for each ``coarse_tile_copy_*``. Both
         markers retired themselves the moment those modes passed (each fails a
         clean run), so only the ortools skip for the cpsat solver remains.
@@ -868,7 +870,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Loop nests follow tile ownership, not TileSpec equality
 # ---------------------------------------------------------------------------
-_CHOSEN_TILINGS = "torch_spyre._inductor.scratchpad.coarse_tiling.chosen_tilings"
+_CHOSEN_TILINGS = "torch_spyre._inductor.scratchpad.sog.apply_plan._chosen_tilings"
 _D0_BY_4 = TileSpec((TileAxis(host_dim=0, count=4),))
 _D1_BY_4 = TileSpec((TileAxis(host_dim=1, count=4),))
 _D0_BY_2 = TileSpec((TileAxis(host_dim=0, count=2),))
@@ -985,25 +987,27 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         """Compile ``fn`` as though the solve had tiled every op ``d0:4``.
 
         Bypasses the solve's own pairing, so what is left to split an
-        out-of-step group is ``apply_tilings`` itself. The solve is offered no
-        tiling: it places every buffer untiled, and a tiling it chose itself
-        would place each buffer at that tiling's footprint, which ``d0:4``
-        then does not fit.
+        out-of-step group is ``apply_tilings`` itself. The tiling is forced where
+        the solve's plan is read onto the graph, so the graph's cuts follow it.
+        The solve is offered no tiling: it places every buffer untiled, and a
+        tiling it chose itself would place each buffer at that tiling's
+        footprint, which ``d0:4`` then does not fit.
         """
+        read_buffer = read_back_allocation._read_buffer
 
-        def chosen(graph, allocation):
-            return {
-                op.get_operation_name(): _D0_BY_4
-                for op in graph.operations
-                if isinstance(op, ComputedBuffer)
-            }
+        def tiled_d0(entry, buffer, alignment):
+            tiled = read_buffer(entry, buffer, alignment)
+            if not isinstance(entry, ComputeNode):
+                return tiled
+            entry.tiling = _D0_BY_4
+            return True
 
         def offered(alloc, op, max_cores):
             return [TileSpec()]
 
         with (
             patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
-            patch(_CHOSEN_TILINGS, chosen),
+            patch.object(read_back_allocation, "_read_buffer", tiled_d0),
         ):
             return self._compile(fn, args)
 
@@ -1069,10 +1073,10 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
 
-        def chosen(graph, allocation):
+        def chosen(graph, ops):
             return {
                 op.get_operation_name(): _D1_BY_4
-                for op in graph.operations
+                for op in ops.values()
                 if isinstance(op, ComputedBuffer) and not _reads_graph_inputs_only(op)
             }
 
@@ -1097,10 +1101,10 @@ class TileOwnershipGroupingTests(unittest.TestCase):
             (TileAxis(host_dim=0, count=2), TileAxis(host_dim=1, count=2))
         )
 
-        def chosen(graph, allocation):
+        def chosen(graph, ops):
             return {
                 op.get_operation_name(): nested
-                for op in graph.operations
+                for op in ops.values()
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1132,7 +1136,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         # divided, so the untiled consumer reads a buffer of the size it
         # expects. The enumerator does not offer this tiling, so the menu
         # offers it alone: the solve then picks a division the tile can state,
-        # which forcing ``chosen_tilings`` after the solve would not.
+        # which forcing a tiling after the solve would not.
         x = torch.randn(1, 64, 2048, dtype=torch.float16)
         y = torch.randn(1, 64, 2048, dtype=torch.float16)
         unit_tile = TileSpec((TileAxis(host_dim=1, count=64),))
@@ -1560,10 +1564,10 @@ class PaddedBufferTilingTests(unittest.TestCase):
         )
         x = x_cpu.to(device=DEVICE_NAME, device_layout=stl)
 
-        def chosen(graph, allocation):
+        def chosen(graph, ops):
             return {
                 op.get_operation_name(): spec
-                for op in graph.operations
+                for op in ops.values()
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1816,57 +1820,68 @@ class SplitsOnTileTests(unittest.TestCase):
         )
 
 
-class CommitLxViewsTests(unittest.TestCase):
-    """``commit_lx_views`` sets ``lx_view`` on each buffer placed in LX. A
-    buffer takes the view the residency judge accepts for it; the source of
-    an accepted relayout takes the source view of its plan instead."""
+class WriteViewsTests(unittest.TestCase):
+    """``_write_views`` gives each node the plan placed in LX the view LX holds it
+    under. A node takes the view the residency judge accepts for it; the source of
+    an accepted relayout takes the source view of its relayout step instead."""
 
     def setUp(self):
         ops = {name: _pointwise_op((4, 64), name=name) for name in ("a", "b")}
         self.graph = SimpleNamespace(
-            operations=list(ops.values()), try_get_buffer=ops.get
+            operations=list(ops.values()),
+            try_get_buffer=ops.get,
+            graph_input_names=[],
         )
         # What the judge itself accepts for each buffer of this graph.
         _, _, self.judged = get_ncores_for_buffers(self.graph)
 
     @staticmethod
-    def _buf(name, address=None):
-        return CoreDivisionBuffer(
-            name, 128, [0, 1], core_divisions=[CoreDivision()], address=address
+    def _node(name, address=None, *, reads=None):
+        return OpaqueNode(
+            name=name,
+            layout=None,
+            inputs=()
+            if reads is None
+            else (InPort(name="in0", operand=0, index=sympy.S.Zero, source=reads),),
+            out=OutPort(),
+            resident=address is not None,
+            offset=address,
+            footprint=None if address is None else 128,
         )
 
-    def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
-        resident, spilled = self._buf("a", address=0), self._buf("b")
-        commit_lx_views(self.graph, [resident, spilled], [])
-        self.assertEqual(resident.lx_view, self.judged["a"])
-        self.assertIsNone(spilled.lx_view)
+    def test_a_resident_node_takes_the_view_the_judge_accepted(self):
+        resident, spilled = self._node("a", 0), self._node("b")
+        sog = SpyreOptimizationGraph()
+        sog.add(resident)
+        sog.add(spilled)
+        _write_views(sog, self.graph, {})
+        self.assertEqual(resident.view, self.judged["a"])
+        self.assertIsNone(spilled.view)
 
-    def test_a_relayout_source_takes_the_view_its_plan_carries(self):
+    def test_a_relayout_source_takes_the_view_its_step_carries(self):
         core_id = sympy.Symbol("core_id")
-        plan = LXRelayoutPlan(
-            "a",
-            ("b",),
-            PerCoreView(((0, 4),), ((0, core_id),), num_cores=4),
-            PerCoreView(((0, 2),), ((0, sympy.floor(core_id / 2)),), num_cores=4),
-            4,
+        source_view = PerCoreView(((0, 4),), ((0, core_id),), num_cores=4)
+        destination_view = PerCoreView(
+            ((0, 2),), ((0, sympy.floor(core_id / 2)),), num_cores=4
         )
-        self.assertNotEqual(plan.source_view, self.judged["a"])
-        source, consumer = self._buf("a", address=0), self._buf("b", address=128)
-        # The copy is in the allocation but is not a buffer of the graph:
-        # materialize_lx_relayouts gives its destination the plan's view.
-        copy = RelayoutCopyBuffer(
-            relayout_copy_name("a", 0),
-            128,
-            [1, 2],
-            core_divisions=[CoreDivision()],
-            address=256,
-            relayout_parent="a",
-            group=0,
+        plan = LXRelayoutPlan("a", ("b",), source_view, destination_view, 4)
+        step = Relayout(
+            resident=True,
+            offset=256,
+            footprint=128,
+            view=destination_view,
+            plan=plan,
         )
-        commit_lx_views(self.graph, [source, copy, consumer], [plan])
-        self.assertIs(source.lx_view, plan.source_view)
-        self.assertEqual(consumer.lx_view, self.judged["b"])
-        self.assertIsNone(copy.lx_view)
+        self.assertNotEqual(source_view, self.judged["a"])
+        source, consumer = self._node("a", 0), self._node("b", 128, reads="a")
+        sog = SpyreOptimizationGraph()
+        sog.add(source)
+        sog.add(consumer)
+        sog.relayouts.append(step)
+        sog.connect(source.out_port(), consumer.in_ports()[0]).steps.append(step)
+        _write_views(sog, self.graph, {})
+        self.assertIs(source.view, source_view)
+        self.assertEqual(consumer.view, self.judged["b"])
 
 
 class _HeldDivisions(sa._GeneratedDivisions):

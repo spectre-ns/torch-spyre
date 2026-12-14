@@ -228,7 +228,7 @@ dict from op name to tilings, are passed to the allocator
 (`plan_allocation(span_overflow_menus=...)`), which does not store them.
 `_enumerate_core_divisions` offers an op its menu in place of auto tiling's
 options. Each op's candidates are the divisions of each menu tiling's per-tile
-frame, so the solve picks a tiling with the split, and `apply_chosen_tilings`
+frame, so the solve picks a tiling with the split, and `apply_plan`
 applies it after the solve.
 
 The cost objective prices a one-tiling menu with its concrete tile counts, and
@@ -391,11 +391,15 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 3. **Layout planning.** The solver partitions off every barred buffer
    (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
    rest it can fit; whatever is left gets `address=None` and stays on HBM.
-4. **Push allocation.** Successful placements are written to
-   `layout.allocation["lx"] = addr` on each buffer's `FixedTiledLayout`.
+4. **Apply the plan.** The solver's choices are read onto the optimization
+   graph, and `apply_plan` (`scratchpad/sog/apply_plan.py`) writes it into the
+   lowered graph: the coarse tilings, the work divisions, then, once
+   `check_decisions` has passed, each placement as
+   `layout.allocation["lx"] = addr` on the buffer's `FixedTiledLayout`, and the
+   relayout copies. A plan that breaks a rule raises `RuleViolation`.
 5. **Post-passes.** Reserved for solver-driven graph mutations such as op
-   re-ordering. Output-boundary cloning already runs as part of push
-   allocation: `_push_allocation` calls
+   re-ordering. Output-boundary cloning already runs as part of the apply:
+   `apply_plan` calls
    `graph_editor.push_allocation_with_clone(..., input=False)` and
    `change_graph_output` to promote a producer to LX and clone the value
    back to a graph output.
