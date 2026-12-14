@@ -20,6 +20,7 @@ from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
 
 if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
     from torch_spyre._inductor.work_division import Axis, CoreDivision
     from torch_spyre._inductor.optimizer.tiling import TileSpec
 
@@ -65,4 +66,6 @@ class Restickify(Step):
 
 @dataclass(eq=False, kw_only=True)
 class Relayout(Step):
-    pass
+    # What materializing the copy needs: the source it reads, the consumers it
+    # serves, and both ends' views, addresses and footprints.
+    plan: "LXRelayoutPlan | None" = None

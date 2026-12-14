@@ -12,16 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Decodes the plan today's allocator produced onto the optimization graph. It
-goes when the last solver becomes a family; it writes only the fields the builder
-left undecided."""
+"""Decodes the plan today's allocator produced onto the optimization graph, which
+``apply_plan`` writes. It goes when the last solver becomes a family; it writes only
+the fields the builder left undecided."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import ComputedBuffer, Operation
 
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.pass_utils import _per_core_view_on_buf, op_read_writes
@@ -214,7 +214,8 @@ def _read_relayouts(
     accepted_relayouts: Sequence[LXRelayoutPlan],
     alignment: int,
 ) -> None:
-    """One relayout step per accepted plan, shared by every consumer edge it serves."""
+    """One relayout step per accepted plan, on the graph and on every consumer edge
+    it serves."""
     entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
     entries.update(
         {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
@@ -227,7 +228,9 @@ def _read_relayouts(
                 plan.destination_footprint_bytes, alignment
             ),
             view=plan.destination_view,
+            plan=plan,
         )
+        graph.relayouts.append(step)
         for consumer_name in plan.consumer_names:
             consumer = entries.get(consumer_name)
             if isinstance(consumer, Restickify):
@@ -293,10 +296,16 @@ def read_back_allocation(
     lowering: GraphLowering,
     allocation: Sequence[LifetimeBoundBuffer],
     accepted_relayouts: Sequence[LXRelayoutPlan],
+    *,
+    handoffs: Mapping[str, str] | None = None,
+    collective_stages: Mapping[str, Sequence[Operation]] | None = None,
 ) -> None:
     """Write the solver's plan onto ``graph``: residency, address, size and view per
     buffer, the chosen division and tiling, the in-place edges, the consumers'
-    read views, the relayouts and the cuts."""
+    read views, the relayouts and the cuts.
+
+    ``handoffs`` maps a graph input to the buffer that took its address in place,
+    and ``collective_stages`` a staged result to the accesses its drain takes."""
     entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
     entries.update(
         {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
@@ -318,3 +327,8 @@ def read_back_allocation(
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
     _read_cuts(graph, tiled, set(lowering.get_output_names()))
     _read_in_place(graph, allocation)
+    for node in graph.nodes:
+        node.handoff_child = (handoffs or {}).get(node.name)
+        node.drain_readers = tuple(
+            op.get_name() for op in (collective_stages or {}).get(node.name, ())
+        )
