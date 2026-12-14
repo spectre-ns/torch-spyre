@@ -231,7 +231,7 @@ dict from op name to tilings, are passed to the allocator
 (`plan_allocation(span_overflow_menus=...)`), which does not store them.
 `_enumerate_core_divisions` offers an op its menu in place of auto tiling's
 options. Each op's candidates are the divisions of each menu tiling's per-tile
-frame, so the solve picks a tiling with the split, and `apply_chosen_tilings`
+frame, so the solve picks a tiling with the split, and `apply_plan`
 applies it after the solve.
 
 The cost objective prices a one-tiling menu with its concrete tile counts, and
@@ -254,7 +254,7 @@ the loop, and a combine op in the loop that adds each trip's partial result to
 it. The solver prices that traffic per trip
 (`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
 the split of the op it drains, as a copy op does (`apply_plan`), and the
-fill is left to work division (`apply_chosen_tilings`).
+fill is left to work division.
 
 Every other group is tiled with the planner's tilings right away
 (`apply_planner_tilings`), so the solve plans the graph the pass would have
@@ -409,7 +409,8 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
    rest it can fit; whatever is left gets `address=None` and stays on HBM.
 4. **Apply the plan.** The solver's choices are read onto the optimization
-   graph, and `apply_plan` (`optimizer/apply_plan.py`) writes each placement as
+   graph, and `apply_plan` (`optimizer/apply_plan.py`) writes it into the
+   lowered graph: the coarse tilings, the work divisions, then each placement as
    `layout.allocation["lx"] = addr` on the buffer's `FixedTiledLayout`, and the
    relayout copies.
 5. **Post-passes.** Reserved for solver-driven graph mutations such as op
