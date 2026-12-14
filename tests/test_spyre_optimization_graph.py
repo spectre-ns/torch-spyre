@@ -14,6 +14,7 @@
 """The graph types of the LX allocator that production uses: an op's axes and how
 its work splits across cores."""
 
+import pytest
 import sympy
 
 from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
@@ -23,8 +24,14 @@ def test_a_split_over_axes_keeps_the_factors_above_one_in_axis_order():
     rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
     cols = Axis(sympy.Symbol("d1"), sympy.Integer(128))
     depth = Axis(sympy.Symbol("d2"), sympy.Integer(32), reduction=True)
-    factors = {depth.symbol: 2, cols.symbol: 1, rows.symbol: 4, sympy.Symbol("x"): 8}
+    factors = {depth.symbol: 2, cols.symbol: 1, rows.symbol: 4, sympy.Symbol("x"): 1}
     split = WorkSplit.over((rows, cols, depth), factors)
     assert split == WorkSplit(((rows, 4), (depth, 2)))
     assert split.by_symbol() == {rows.symbol: 4, depth.symbol: 2}
     assert WorkSplit.over((rows,), {}) == WorkSplit()
+
+
+def test_a_factor_on_a_symbol_that_is_not_an_axis_is_rejected():
+    rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
+    with pytest.raises(ValueError, match=r"unknown axes: \['x'\]"):
+        WorkSplit.over((rows,), {sympy.Symbol("x"): 8})

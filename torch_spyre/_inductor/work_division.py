@@ -945,14 +945,20 @@ def _mark_restickify_sweep_dim(
 
 
 def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
-    """``op``'s iteration variables as axes, in iteration-space order. A reduction's
-    axes that its write does not range over are its reduction axes."""
+    """``op``'s iteration variables as axes, in iteration-space order.
+
+    A reduction axis is one that the write of a reduction does not range over.
+    :func:`iteration_space_from_op` builds a reduction's space that way, as the
+    write's ranges followed by the symbols only the reads add, so no device
+    layout is needed to tell the two apart.
+    """
     space = iteration_space_from_op(op)
     if not isinstance(op.data, Reduction):
         return tuple(Axis(sym, extent) for sym, extent in space.items())
-    written = next(iter(op_read_writes(op).writes)).ranges
+    (write,) = op_read_writes(op).writes
     return tuple(
-        Axis(sym, extent, reduction=sym not in written) for sym, extent in space.items()
+        Axis(sym, extent, reduction=sym not in write.ranges)
+        for sym, extent in space.items()
     )
 
 

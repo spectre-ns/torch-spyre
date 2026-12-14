@@ -104,7 +104,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     TileAxis,
     TileSpec,
 )
-from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
+from torch_spyre._inductor.scratchpad.sog.graph import Axis
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
 )
@@ -124,12 +124,12 @@ from torch_spyre._inductor.work_division import (
     adjust_it_space_for_padding,
     adjust_it_space_for_sticks,
     apply_splits,
-    op_axes,
-    op_work_split,
     defer_work_division,
     deferred_work_division,
     enumerate_work_division_candidates,
     multi_dim_iteration_space_split,
+    op_axes,
+    op_work_split,
     span_floors,
     work_division_context_for_op,
     work_division_splits_are_legal,
@@ -3013,20 +3013,6 @@ class TestOpWorkSplit(unittest.TestCase):
             op_axes(self._Reduction()),
             (Axis(i0, sympy.Integer(8)), Axis(r0, sympy.Integer(64), reduction=True)),
         )
-
-    def test_the_split_keeps_the_factors_above_one_in_axis_order(self):
-        i0, r0, other = _isym("i0"), _isym("r0"), _isym("other")
-        op = self._Reduction()
-        split = op_work_split(op, {r0: 4, i0: 2, other: 2})
-        self.assertEqual(
-            split.factors,
-            (
-                (Axis(i0, sympy.Integer(8)), 2),
-                (Axis(r0, sympy.Integer(64), reduction=True), 4),
-            ),
-        )
-        self.assertEqual(split.by_symbol(), {i0: 2, r0: 4})
-        self.assertEqual(op_work_split(op, {i0: 1}), WorkSplit())
 
     def test_the_committed_ownership_reads_the_split(self):
         i0, r0 = _isym("i0"), _isym("r0")

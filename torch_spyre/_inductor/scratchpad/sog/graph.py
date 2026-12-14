@@ -40,8 +40,16 @@ class WorkSplit:
         cls, axes: Iterable[Axis], factors: Mapping[sympy.Symbol, int]
     ) -> "WorkSplit":
         """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
-        A symbol with no factor, or a factor of 1, stays whole; a symbol that is
-        not one of ``axes`` is not part of the op and is left out."""
+        A symbol with no factor, or a factor of 1, stays whole. Raises
+        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
+        1, since that split would otherwise be lost."""
+        axes = tuple(axes)
+        symbols = {axis.symbol for axis in axes}
+        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
+        if unknown:
+            raise ValueError(
+                f"work split over unknown axes: {sorted(map(str, unknown))}"
+            )
         return cls(
             tuple(
                 (axis, int(factors[axis.symbol]))
