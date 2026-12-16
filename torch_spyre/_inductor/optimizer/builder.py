@@ -51,6 +51,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     InputNode,
     OpNode,
     OpaqueNode,
+    is_loop_carry_update,
     stick_host_dim,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
@@ -111,18 +112,25 @@ class Builder:
         # matched.
         self.unmatched: list[tuple[str, str]] = []
 
-    def build(self, lowering: GraphLowering) -> SpyreOptimizationGraph:
+    def build(
+        self, lowering: GraphLowering, *, division_is_fixed: bool = False
+    ) -> SpyreOptimizationGraph:
+        """``division_is_fixed`` is the allocator's: a drain is planned only when the
+        solve chooses the division."""
         with V.set_graph_handler(lowering):
-            state = _Build(self, lowering)
+            state = _Build(self, lowering, division_is_fixed)
             graph = state.run()
         self.unmatched = state.unmatched
         return graph
 
 
 class _Build:
-    def __init__(self, builder: Builder, lowering: GraphLowering) -> None:
+    def __init__(
+        self, builder: Builder, lowering: GraphLowering, division_is_fixed: bool
+    ) -> None:
         self.factory = builder.ops
         self.lowering = lowering
+        self.division_is_fixed = division_is_fixed
         self.graph = SpyreOptimizationGraph()
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -188,6 +196,8 @@ class _Build:
         if isinstance(node, ComputeNode):
             node.core_division = committed_core_division(op, node.axes, self.deferred)
             node.tiling = loop_tiling(op)
+            if is_loop_carry_update(op):
+                node.writes_into = self.node_of[op._loop_carry_record.storage_name]
         self.graph.add(node)
         self.node_of[op.get_name()] = node
 
@@ -226,3 +236,5 @@ class _Build:
                     continue
                 edge = self.graph.connect(out, port)
                 edge.steps.extend(reversed(steps))
+                if isinstance(node, ComputeNode) and node.writes_into is producer:
+                    edge.in_place = True

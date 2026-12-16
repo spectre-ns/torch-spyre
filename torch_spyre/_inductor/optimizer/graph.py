@@ -69,6 +69,7 @@ class DataEdge:
 
     src: OutPort
     dst: InPort
+    in_place: bool | None = None
     steps: list[Step] = field(default_factory=list)
 
     def read_view(self) -> PerCoreView | None:

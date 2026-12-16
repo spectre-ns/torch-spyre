@@ -80,8 +80,9 @@ def _ports_of_type(node: "OpNode", port_type: type[_Port]) -> Iterator[_Port]:
 class OpNode(ABC):
     """What every node has. Never instantiated: every node is a concrete subclass.
 
-    ``matches`` tests an IR op with the predicates codegen uses; ``from_ir`` reads
-    the node from it.
+    ``view`` is the node's own per-core view and ``footprint`` the per-core bytes
+    the solve placed. ``matches`` tests an IR op with the predicates codegen uses;
+    ``from_ir`` reads the node from it.
     """
 
     name: str  # the op's buffer name in the GraphLowering
@@ -267,6 +268,7 @@ class ComputeNode(OpNode):
 
     axes: tuple[Axis, ...]
     out: OutPort
+    writes_into: OpNode | None = None
     core_division: CoreDivision | None = None
     # The factors each axis may take, ``None`` for an op with no work division.
     tiling: TileSpec | None = None
@@ -285,6 +287,7 @@ class ComputeNode(OpNode):
         by_symbol = {axis.symbol: axis for axis in axes}
         out = OutPort(
             axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
+            index=_write(op).index,
         )
         return cls(
             name=op.get_name(),
