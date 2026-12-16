@@ -28,9 +28,9 @@ class Step(ABC):
     """One transform on a data edge. Never instantiated; each kind subclasses it.
 
     ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
-    ``position`` is the step's place on its edge. ``name`` is the op's buffer name
-    when the step was already an op. ``footprint`` is the per-core bytes the solve
-    placed, ``None`` while undecided.
+    ``position`` is the step's place on its edge, ``None`` for the solve to decide.
+    ``name`` is the op's buffer name when the step was already an op. ``footprint``
+    is the per-core bytes the solve placed, ``None`` while undecided.
     """
 
     resident: bool | None = None

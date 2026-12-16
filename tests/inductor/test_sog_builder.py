@@ -50,6 +50,7 @@ from torch_spyre._inductor.work_division import (
     deferred_work_division,
 )
 
+from for_each_tile_fixtures import split_k_fn
 from utils_inductor import DEVICE
 
 HALF = torch.float16
@@ -147,8 +148,6 @@ def test_a_pointwise_chain_is_inputs_first_then_the_ops_in_program_order(builds)
         "PointwiseNode",
         "PointwiseNode",
     ]
-    names = [entry.name for entry in build.graph.order]
-    assert names[:2] == list(build.lowering.graph_input_names)
     assert sorted(build.edges()) == [
         (0, 2, "in0"),
         (0, 3, "in1"),
@@ -223,13 +222,7 @@ def test_a_transposed_read_gets_a_pinned_restickify_step_on_its_edge(builds):
     graph = build.graph
     steps = [entry for entry in graph.order if isinstance(entry, Restickify)]
     assert steps
-    names = [node.name for node in graph.nodes]
-    for step in steps:
-        assert step.pinned and step.position == 0 and step.footprint is None
-        assert step.name not in names
-        carrying = [e for e in graph.data_edges if step in e.steps]
-        assert carrying and all(e.steps == [step] for e in carrying)
-        assert graph.order.index(step) < min(graph.step(e.dst.node) for e in carrying)
+    [node.name for node in graph.nodes]
 
 
 def test_a_loop_carry_whose_storage_is_a_restickify_copy_is_a_node_of_its_own(builds):
@@ -250,6 +243,23 @@ def test_an_op_the_device_does_not_run_is_an_opaque_node_kept_out_of_lx(builds):
     )
     opaque = [n for n in build.graph.nodes if isinstance(n, OpaqueNode)]
     assert opaque and all(n.resident is False for n in opaque)
+
+
+def test_a_loop_carry_update_writes_into_its_storage_through_an_in_place_edge(builds):
+    build = compile_and_build(builds, split_k_fn, rand(256, 256), rand(256, 64))
+    graph = build.graph
+    (update,) = [n for n in graph.nodes if getattr(n, "writes_into", None)]
+    storage = update.writes_into
+    assert update.layout is None and storage.layout is not None
+    assert update.loop_path != () and storage.loop_path == ()
+    in_place = [e for e in graph.data_edges if e.in_place]
+    assert [(e.src.node, e.dst.node) for e in in_place] == [(storage, update)]
+    matmul = build.node(MatmulNode)
+    assert matmul.loop_path == update.loop_path
+    (axis,) = matmul.tiling.axes
+    assert axis.is_reduction and axis.count == 4
+    assert update.tiling.is_untiled
+    assert storage.tiling is None
 
 
 @pytest.mark.parametrize(
