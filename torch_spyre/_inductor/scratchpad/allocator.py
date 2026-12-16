@@ -1415,7 +1415,9 @@ class ScratchpadAllocator:
         # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
-        self._hardware = replace(HARDWARE[config.hardware], cores=config.sencores)
+        self._hardware = replace(
+            HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
+        )
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
             builder = Builder(self._hardware)
             self._optimization_graph = builder.build(graph)
@@ -2644,7 +2646,7 @@ class ScratchpadAllocator:
         if self._optimization_graph is None or self._hardware is None:
             return
         with timing_recorder.stage("stage:Scratchpad:read_back_plan"):
-            read_back_allocation(self._optimization_graph, buffers)
+            read_back_allocation(self._optimization_graph, self._hardware, buffers)
 
     def _set_one_allocation(
         self,
