@@ -16,6 +16,8 @@ from abc import ABC
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.ir import FixedTiledLayout
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import Axis, CoreDivision
@@ -25,15 +27,25 @@ if TYPE_CHECKING:
 class Step(ABC):
     """One transform on a data edge. Never instantiated; each kind subclasses it.
 
-    ``name`` is the op's buffer name when the step was already an op, which
-    ``pinned`` marks.
+    ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
+    ``position`` is the step's place on its edge. ``name`` is the op's buffer name
+    when the step was already an op. ``footprint`` is the per-core bytes the solve
+    placed, ``None`` while undecided.
     """
 
     resident: bool | None = None
     offset: int | None = None
     footprint: int | None = None
     pinned: bool = False
+    position: int | None = None
+    layout: FixedTiledLayout | None = None
+    view: PerCoreView | None = None
     name: str | None = None
+
+
+@dataclass(eq=False, kw_only=True)
+class CopyOut(Step):
+    pass
 
 
 @dataclass(eq=False, kw_only=True)
@@ -42,3 +54,11 @@ class Restickify(Step):
     # the solve decides it.
     axes: tuple["Axis", ...] = ()
     core_division: "CoreDivision | None" = None
+    # How the op slices what it reads: a core-sliced resident source is safe to
+    # read when this is the source's own partition.
+    read_view: PerCoreView | None = None
+
+
+@dataclass(eq=False, kw_only=True)
+class Relayout(Step):
+    pass
