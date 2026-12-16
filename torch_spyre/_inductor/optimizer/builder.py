@@ -30,15 +30,39 @@ from torch_spyre._inductor.pass_utils import (
 from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.work_division import (
+    Axis,
+    CoreDivision,
+    deferred_work_division,
+)
 from torch_spyre._inductor.optimizer.hardware import (
     Hardware,
     OpFactory,
     UnsupportedOp,
 )
 from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
     InputNode,
     OpaqueNode,
 )
+
+
+def committed_core_division(
+    op: Operation, axes: tuple[Axis, ...], deferred: set[str]
+) -> CoreDivision | None:
+    """The division the work-division pass committed for ``op``; ``None`` while the
+    solve still owns it."""
+    if op.get_name() in deferred:
+        return None
+    ownership = getattr(op, "iteration_space_ownership", None)
+    slices = {} if ownership is None else ownership.work_slices
+    return CoreDivision(
+        tuple(
+            (axis, int(slices[axis.symbol]))
+            for axis in axes
+            if int(slices.get(axis.symbol, 1)) > 1
+        )
+    )
 
 
 def _unwrapped(buffer):
@@ -73,6 +97,7 @@ class _Build:
         self.graph = SpyreOptimizationGraph()
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
+        self.deferred = deferred_work_division(lowering)
         self.unmatched: list[tuple[str, str]] = []
 
     def run(self) -> SpyreOptimizationGraph:
@@ -106,4 +131,6 @@ class _Build:
             # The rest of the graph is still planned: the op's output stays in HBM.
             self.unmatched.append((op.get_name(), type(op).__name__))
             node = OpaqueNode.from_ir(op, self.factory)
+        if isinstance(node, ComputeNode):
+            node.core_division = committed_core_division(op, node.axes, self.deferred)
         self.graph.add(node)
