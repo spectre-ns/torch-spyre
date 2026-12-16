@@ -244,8 +244,11 @@ def _read_relayouts(
                         port.edge.steps.append(step)
 
 
-def _read_cuts(graph: SpyreOptimizationGraph, tiled: set[str]) -> None:
-    """A tiled node read by a node of another nest copies out on each edge across."""
+def _read_cuts(
+    graph: SpyreOptimizationGraph, tiled: set[str], outputs: set[str]
+) -> None:
+    """A cut is where a chosen tiling ends: a tiled node read by a node of another
+    nest, or written out as a graph output. Each edge across one copies out."""
     for node in graph.nodes:
         if node.name not in tiled or not isinstance(node, ComputeNode):
             continue
@@ -263,6 +266,8 @@ def _read_cuts(graph: SpyreOptimizationGraph, tiled: set[str]) -> None:
         ]
         for edge in crossing:
             edge.steps.append(CopyOut(resident=False, position=len(edge.steps)))
+        if crossing or node.name in outputs:
+            graph.cuts.add(graph.step(node))
 
 
 def _read_tiled_domains(
@@ -303,5 +308,5 @@ def read_back_allocation(
     _read_tiled_domains(graph, lowering, tiled)
     _read_views(graph, lowering)
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
-    _read_cuts(graph, tiled)
+    _read_cuts(graph, tiled, set(lowering.get_output_names()))
     _read_in_place(graph, allocation)

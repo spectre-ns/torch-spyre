@@ -20,10 +20,12 @@ from torch_spyre._inductor.constants import (
     SPYRE_CORES,
     SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
     SPYRE_LX_BYTES,
+    SPYRE_STICK_BYTES,
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.flags import (
     Optimization,
+    PortFact,
     Rule,
     every,
 )
@@ -38,6 +40,12 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScanNode,
     ScatterNode,
 )
+from torch_spyre._inductor.optimizer.steps import (
+    CopyOut,
+    Relayout,
+    Restickify,
+    Step,
+)
 
 
 @dataclass(frozen=True)
@@ -48,7 +56,10 @@ class Hardware:
     cores: int
     lx_bytes: int
     alignment: int
+    stick_bytes: int
+    facts: PortFact | None
     rules: Rule | None
+    steps: frozenset[type[Step]]
     optimizations: Optimization | None
 
 
@@ -57,7 +68,10 @@ SPYRE_V1 = Hardware(
     cores=SPYRE_CORES,
     lx_bytes=SPYRE_LX_BYTES,
     alignment=SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    stick_bytes=SPYRE_STICK_BYTES,
+    facts=every(PortFact),
     rules=every(Rule),
+    steps=frozenset({CopyOut, Restickify, Relayout}),
     optimizations=every(Optimization),
 )
 
