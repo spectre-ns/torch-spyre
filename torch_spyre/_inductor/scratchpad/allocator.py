@@ -95,6 +95,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.optimizer.builder import Builder
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import HARDWARE
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -1342,6 +1345,8 @@ class ScratchpadAllocator:
         self._validated_drain_plans: dict[str, DrainPlan] = {}
         # Staged matmul result -> its collective (first) and every later access.
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
+        # The graph and card of the plan being made, set by plan_allocation.
+        self._optimization_graph: SpyreOptimizationGraph | None = None
 
     @staticmethod
     def _planned_lx_buffer_names(
@@ -1404,6 +1409,10 @@ class ScratchpadAllocator:
         # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
+        with timing_recorder.stage("stage:Scratchpad:build_graph"):
+            builder = Builder(HARDWARE[config.hardware])
+            self._optimization_graph = builder.build(graph)
+            report_unmatched_ops(builder.unmatched)
         buffers = self._prepare_buffers(
             graph,
             program=program,
@@ -2635,6 +2644,14 @@ class ScratchpadAllocator:
         layout = buf.get_layout()
         layout.allocation["lx"] = address
         layout.lx_view = lx_view
+
+
+def report_unmatched_ops(unmatched: Sequence[tuple[str, str]]) -> None:
+    """Warn for each op no node class matched; the plan keeps its output in HBM.
+    Production does not fail on it; the test suites replace this to fail the
+    test."""
+    for name, kind in unmatched:
+        logger.warning("LX planning: no node class matches %s (%s)", name, kind)
 
 
 def _lx_planning_size() -> int:
