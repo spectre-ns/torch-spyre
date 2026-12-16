@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 import pytest
 import sympy
 import torch
+from sympy import Mod
 from torch import fx
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -42,6 +43,7 @@ from torch._inductor.virtualized import V, ops
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import config
+from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.pass_utils import (
     iteration_space_from_op,
@@ -77,6 +79,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScatterNode,
 )
 from torch_spyre._inductor.optimizer.steps import (
+    Relayout,
     Restickify,
 )
 
@@ -90,6 +93,12 @@ def tiled_layout(shape, dtype=torch.float16):
         list(shape), stride, dtype, list(range(len(shape)))
     )
     return FixedTiledLayout(SPYRE, dtype, list(shape), stride, device_layout)
+
+
+def per_core_view(split):
+    return PerCoreView(
+        ((0, split),), ((0, Mod(sympy.Symbol("core_id"), split)),), split
+    )
 
 
 class IrBuilder:
@@ -549,8 +558,9 @@ def test_only_a_pinned_step_can_be_placed_in_the_program():
 
 def test_a_restickify_step_carries_the_axes_and_division_of_its_op():
     split = CoreDivision()
-    step = Restickify(name="r", core_division=split)
+    step = Restickify(footprint=0, name="r", core_division=split)
     assert step.axes == () and step.core_division is split and step.name == "r"
+    assert Relayout(footprint=0).name is None
 
 
 def padded_layout(shape, stick_dim_order):

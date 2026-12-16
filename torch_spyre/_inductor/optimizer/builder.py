@@ -24,6 +24,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
 from torch_spyre._inductor.loop_node import all_ops, is_loop_carry_storage
 from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
@@ -191,17 +192,22 @@ class _Build:
         self.node_of[op.get_name()] = node
 
     def _add_restickify(self, op: ComputedBuffer) -> None:
+        assert isinstance(op.layout, FixedTiledLayout)
         source = _restickify_input(op, self.lowering)[0].name
+        depth = self.depth_of[source] + 1 if source in self.depth_of else 0
         axes = op_axes(op)
         step = Restickify(
             name=op.get_name(),
             axes=axes,
             core_division=committed_core_division(op, axes, self.deferred),
             pinned=True,
+            position=depth,
+            layout=op.layout,
         )
         self.graph.add_pinned_step(step)
         self.step_of[op.get_name()] = step
         self.restickify_source[op.get_name()] = source
+        self.depth_of[op.get_name()] = depth
 
     def _connect_edges(self) -> None:
         for node in self.graph.nodes:
