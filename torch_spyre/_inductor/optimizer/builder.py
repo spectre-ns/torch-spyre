@@ -325,12 +325,14 @@ class _Build:
         source = _restickify_input(op, self.lowering)[0].name
         depth = self.depth_of[source] + 1 if source in self.depth_of else 0
         axes = op_axes(op)
+        context = division_context(op)
         step = Restickify(
             name=op.get_name(),
             axes=axes,
             core_division=committed_core_division(
                 op, axes, self.deferred, self.division_is_fixed
             ),
+            division_frame=None if context is None else context.frame(),
             pinned=True,
             position=depth,
             layout=op.layout,
