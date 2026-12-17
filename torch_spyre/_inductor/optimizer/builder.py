@@ -37,6 +37,7 @@ from torch_spyre._inductor.pass_utils import (
     trip_count_estimate,
     try_device_coordinates,
 )
+from torch_spyre._inductor.optimizer.buffer_reader import read_solve_facts
 from torch_spyre._inductor.optimizer.flags import PortFact, common, union
 from torch_spyre._inductor.optimizer.graph import (
     DataEdge,
@@ -63,6 +64,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     is_loop_carry_update,
     stick_host_dim,
 )
+from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.work_division_constraints import (
@@ -160,12 +162,17 @@ class Builder:
         self.unmatched: list[tuple[str, str]] = []
 
     def build(
-        self, lowering: GraphLowering, *, division_is_fixed: bool = False
+        self,
+        lowering: GraphLowering,
+        *,
+        division_is_fixed: bool = False,
+        solve: SolveReadOptions | None = None,
     ) -> SpyreOptimizationGraph:
         """``division_is_fixed`` is the allocator's: the committed work divisions are
-        pinned, and a drain is planned only when the solve chooses the division."""
+        pinned, and a drain is planned only when the solve chooses the division.
+        ``solve`` asks for what the solve reads of each buffer."""
         with V.set_graph_handler(lowering):
-            state = _Build(self, lowering, division_is_fixed)
+            state = _Build(self, lowering, division_is_fixed, solve)
             graph = state.run()
         self.unmatched = state.unmatched
         return graph
@@ -173,12 +180,17 @@ class Builder:
 
 class _Build:
     def __init__(
-        self, builder: Builder, lowering: GraphLowering, division_is_fixed: bool
+        self,
+        builder: Builder,
+        lowering: GraphLowering,
+        division_is_fixed: bool,
+        solve: SolveReadOptions | None,
     ) -> None:
         self.hardware = builder.hardware
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
+        self.solve = solve
         self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -206,6 +218,8 @@ class _Build:
                 self._add_node(op)
         self._connect_edges()
         self._set_port_facts()
+        if self.solve is not None:
+            self.graph.solve = read_solve_facts(self.lowering, self.solve)
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
