@@ -101,6 +101,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
+from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer.buffer_reader import (
     input_residency_reason,
     op_output_good_for_lx_reuse,
@@ -4899,12 +4900,12 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "ops_in_offset_mutation_component",
                 return_value=set(),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._fused_layout_group_ops",
+                "torch_spyre._inductor.optimizer.division_menus._fused_layout_group_ops",
                 return_value={},
             ),
             patch(
@@ -4913,7 +4914,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=((), ()),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.is_restickify_op",
+                "torch_spyre._inductor.optimizer.division_menus.is_restickify_op",
                 return_value=True,
             ),
             patch(
@@ -4921,7 +4922,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=fixed,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
                 return_value=True,
             ),
             patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
@@ -4955,7 +4956,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             work_division_module, "work_division_context_for_op", return_value=ctx
         ):
             with self.assertRaises(Unsupported) as caught:
-                allocator_module._legal_fixed_division(
+                division_menus_module._legal_fixed_division(
                     op, [CoreDivisionAndTiling(splits=splits)], "pinned"
                 )
             message = str(caught.exception)
@@ -4989,7 +4990,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "ops_in_offset_mutation_component",
                 return_value=set(),
             ),
@@ -5003,17 +5004,17 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=[safe, unsafe],
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.division_menus.op_read_writes",
                 return_value=rw,
             ),
             # ``_core_division`` reads the write dep from ``work_division``.
             patch.object(work_division_module, "op_read_writes", return_value=rw),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_fits_sticks",
+                "torch_spyre._inductor.optimizer.division_menus._split_fits_sticks",
                 return_value=True,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
                 side_effect=lambda _op, splits: splits == safe,
             ) as is_legal,
         ):
@@ -5068,7 +5069,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "ops_in_offset_mutation_component",
                 return_value=set(),
             ),
@@ -5082,7 +5083,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=[representable, unrepresentable],
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.division_menus.op_read_writes",
                 return_value=rw,
             ),
             patch.object(work_division_module, "op_read_writes", return_value=rw),
@@ -5107,7 +5108,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(work_division_module, "_compute_span_floors", return_value={}),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_fits_sticks",
+                "torch_spyre._inductor.optimizer.division_menus._split_fits_sticks",
                 return_value=True,
             ),
         ):
@@ -5144,7 +5145,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         fixed = CoreDivisionAndTiling(splits={1: 2})
         with (
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.division_menus.op_read_writes",
                 return_value=rw,
             ),
             patch(
@@ -5157,7 +5158,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=[],
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
                 return_value=True,
             ),
         ):
@@ -5190,7 +5191,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         with (
             patch.object(allocator_module.config, "sencores", 32),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "ops_in_offset_mutation_component",
                 return_value=set(),
             ),
@@ -5204,17 +5205,17 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=[over_budget],
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.division_menus.op_read_writes",
                 return_value=rw,
             ),
             # ``_core_division`` reads the write dep from ``work_division``.
             patch.object(work_division_module, "op_read_writes", return_value=rw),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_fits_sticks",
+                "torch_spyre._inductor.optimizer.division_menus._split_fits_sticks",
                 return_value=True,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
+                "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
                 return_value=True,
             ),
             self.assertRaisesRegex(
@@ -5652,13 +5653,13 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             dep = [MemoryDep(p, n, (n,), (256,)) for p, c in edges if c == op.name]
             return MagicMock(writes=[MemoryDep(op.name, n, (n,), (256,))], reads=dep)
 
-        with patch.multiple(allocator_module, op_read_writes=rw):
-            seeds = allocator_module._fp8_matmul_consumer_seeds(
+        with patch.multiple(division_menus_module, op_read_writes=rw):
+            seeds = division_menus_module._fp8_matmul_consumer_seeds(
                 MagicMock(operations=ops)
             )
             # No fp8 matmul, nothing to align.
             plain = [op for op in ops if op.name in ("q", "total", "after")]
-            no_seeds = allocator_module._fp8_matmul_consumer_seeds(
+            no_seeds = division_menus_module._fp8_matmul_consumer_seeds(
                 MagicMock(operations=plain)
             )
         found = {k: [s.name for s in v] for k, v in seeds.items()}
@@ -5744,10 +5745,14 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         group["kbi"] = "keep_by_index layout group"  # reads mm too, keeps its pin
         with (
             patch.multiple(
-                allocator_module,
+                division_menus_module,
                 ops_in_offset_mutation_component=lambda graph: set(),
-                _find_distinct_matmul_splits=lambda ops: ((), ()),
                 _fused_layout_group_ops=lambda graph, seeds: group,
+                _split_option_is_legal=lambda op, splits: True,
+            ),
+            patch.multiple(
+                allocator_module,
+                _find_distinct_matmul_splits=lambda ops: ((), ()),
                 _fp8_matmul_consumer_seeds=lambda g: {
                     name: [ops["mm"]] for name in ("mul", "mul2", "kbi")
                 },
@@ -5796,7 +5801,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
 
         def plan_and_record(allocator, graph, **kwargs):
             plan(allocator, graph, **kwargs)
-            seeds = allocator_module._fp8_matmul_consumer_seeds(graph)
+            seeds = division_menus_module._fp8_matmul_consumer_seeds(graph)
             planned.extend(
                 "lx" in mm.get_layout().allocation for (mm,) in seeds.values()
             )
