@@ -95,14 +95,15 @@ from .pass_utils import (
 from .propagate_hints import get_op_hints
 from .scratchpad.plan_solver import CoreDivisionAndTiling
 from .optimizer.tiling import TileAxis, TileSpec
+from .optimizer.division_frame import ConstraintResult, DivisionFrame
 from .work_division_constraints import (
-    ConstraintResult,
     WorkDivConstraintContext,
     collect_work_division_constraints,
     has_qfp8wt_tensor,
 )
 
 if TYPE_CHECKING:
+    from .optimizer.nodes import ComputeNode
     from .wsr.enumerate_tilings import TilingSpace
 
 logger = get_inductor_logger("work_division")
@@ -1128,6 +1129,7 @@ class WorkDivisionContext:
         op: ComputedBuffer,
         oi_space: OpIterationSpace,
         max_cores: int | None = None,
+        node: "ComputeNode | None" = None,
     ) -> "WorkDivisionContext":
         """The context for dividing ``op`` over ``oi_space``.
 
@@ -1142,10 +1144,12 @@ class WorkDivisionContext:
         transport indexes are still chosen from ``oi_space``; the choice depends
         only on the iteration symbols, not their extents.
 
+        ``node`` carries the op's rules; it is made from ``op`` when ``None``.
+
         Raises ``Unsupported`` where :func:`_compute_span_floors` does.
         """
         constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-            op, oi_space, committed_splits={}
+            op, oi_space, committed_splits={}, node=node
         )
         constraints = collect_work_division_constraints(constraint_ctx)
         span_min_splits = (
@@ -1170,6 +1174,17 @@ class WorkDivisionContext:
             write_index=write_index,
             read_index=read_index,
             transport_it_space=iteration_space_from_op(op),
+        )
+
+    def frame(self) -> DivisionFrame:
+        """The frame the op's rules are judged in: what this context divides."""
+        return DivisionFrame(
+            it_space=self.it_space,
+            it_space_adjusted=self.it_space_adjusted,
+            output_td=self.tensor_deps[-1],
+            input_tds=self.tensor_deps[:-1],
+            stick_vars=self.stick_vars,
+            reduction_vars=self.reduction_vars,
         )
 
     @property
@@ -1289,6 +1304,7 @@ def work_division_context_for_op(
     op: ComputedBuffer,
     max_cores: int | None = None,
     tiling: "TileSpec | None" = None,
+    node: "ComputeNode | None" = None,
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
@@ -1313,8 +1329,8 @@ def work_division_context_for_op(
     prices the same candidate on.
 
     The span floors are computed in the same frame, so a tiling that shrinks
-    a span relaxes them. Raises ``Unsupported`` where
-    :func:`_compute_span_floors` does.
+    a span relaxes them. ``node`` carries the op's rules; it is made from ``op``
+    when ``None``. Raises ``Unsupported`` where :func:`_compute_span_floors` does.
     """
     frame_it_space = None
     if tiling is not None and not tiling.is_untiled:
@@ -1326,7 +1342,9 @@ def work_division_context_for_op(
         frame_it_space = frame.iter_space
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     oi_space = make_op_iteration_space(op, args, frame_it_space)
-    return WorkDivisionContext.from_op_iteration_space(op, oi_space, max_cores)
+    return WorkDivisionContext.from_op_iteration_space(
+        op, oi_space, max_cores, node=node
+    )
 
 
 def enumerate_work_division_candidates(
