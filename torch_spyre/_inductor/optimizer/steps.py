@@ -58,7 +58,9 @@ class Restickify(Step):
     # A pinned restickify op the builder turned into a step is judged by the same
     # rule a pointwise node is.
     RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.RESTICKIFY_PADDING_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+        Restriction.RESTICKIFY_PADDING_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
+        | Restriction.OVERLAPPING_WINDOW_UNSPLIT
     )
     # The op's iteration axes and its committed division; ``core_division`` is None when
     # the solve decides it.

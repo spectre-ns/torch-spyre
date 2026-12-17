@@ -326,7 +326,9 @@ class ComputeNode(OpNode):
     # counts, and the padded-reduction rule has always judged all of them. Aligned
     # ownership judges every op's operands.
     COMMON_RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+        Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
+        | Restriction.OVERLAPPING_WINDOW_UNSPLIT
     )
     RESTRICTIONS: ClassVar[Restriction]
     axes: tuple[Axis, ...]
@@ -726,8 +728,9 @@ class WindowedReductionNode(ReductionNode):
     ``padded_pool`` is set for a pool with non-zero padding, ``padded_conv`` for a
     depthwise convolution with non-zero padding."""
 
+    # Their windows are realized through dedicated SDSC fields, not coordinates.
     RESTRICTIONS = (
-        STRUCTURED_REDUCTION_RESTRICTIONS
+        (STRUCTURED_REDUCTION_RESTRICTIONS & ~Restriction.OVERLAPPING_WINDOW_UNSPLIT)
         | Restriction.WINDOW_UNSPLIT
         | Restriction.STRIDED_SPATIAL_UNSPLIT
         | Restriction.PADDED_POOL_SPATIAL
