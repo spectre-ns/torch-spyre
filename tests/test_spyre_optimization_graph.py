@@ -76,6 +76,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     GatherNode,
     InputNode,
+    KeepByIndexNode,
     MatmulNode,
     OpaqueNode,
     PointwiseNode,
@@ -176,6 +177,18 @@ def make_topk_op(ir):
     )
 
 
+def make_keep_by_index_op(ir):
+    _, load_values = ir.input_buffer("values", [4, 128])
+    _, load_indices = ir.input_buffer("indices", [4, 8], torch.int32)
+    return ir.reduction(
+        "keep",
+        [4, 128],
+        [8],
+        lambda i, r: load_values([i[0], i[1]]) * load_indices([i[0], r[0]]),
+        reduction_type="keepbyindex",
+    )
+
+
 def make_matmul_op(ir):
     _, load_x = ir.input_buffer("x", [8, 64, 128])
     _, load_y = ir.input_buffer("y", [8, 128, 256])
@@ -237,6 +250,7 @@ OPS = {
     PointwiseNode: make_pointwise_op,
     ReductionNode: make_reduction_op,
     TopKNode: make_topk_op,
+    KeepByIndexNode: make_keep_by_index_op,
     MatmulNode: make_matmul_op,
     GatherNode: make_gather_op,
     ScatterNode: make_scatter_op,
@@ -450,6 +464,7 @@ def test_shared_classes_are_ordered_specific_before_broad():
         "ScatterNode",
         "MatmulNode",
         "TopKNode",
+        "KeepByIndexNode",
         "ReductionNode",
         "ScanNode",
         "PointwiseNode",
