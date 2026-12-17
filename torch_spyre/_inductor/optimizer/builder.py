@@ -49,8 +49,11 @@ from torch_spyre._inductor.optimizer.graph import (
 from torch_spyre._inductor.work_division import (
     Axis,
     CoreDivision,
+    WorkDivisionContext,
+    _has_span_floors,
     deferred_work_division,
     op_axes,
+    work_division_context_for_op,
 )
 from torch_spyre._inductor.optimizer.hardware import (
     Hardware,
@@ -126,6 +129,25 @@ def committed_core_division(
             if int(slices.get(axis.symbol, 1)) > 1
         )
     )
+
+
+def division_context(
+    op: Operation, tiling: TileSpec | None = None, node: ComputeNode | None = None
+) -> WorkDivisionContext | None:
+    """What ``op`` is divided by, under a ``tiling`` the factors of one tile (a tile
+    can lift a span floor the whole op has). ``None`` for an op the work-division
+    pass never divides, one whose span floors cannot be met, or a tiling with no
+    per-tile frame. ``node`` carries the op's rules, made from ``op`` when ``None``."""
+    if not _has_span_floors(op):
+        return None
+    assert isinstance(op, ComputedBuffer)
+    try:
+        context = work_division_context_for_op(op, tiling=tiling, node=node)
+    except Unsupported:
+        return None
+    if context is None:
+        assert tiling is not None, "an untiled op always has a context"
+    return context
 
 
 def loop_tiling(op: Operation) -> TileSpec | None:
@@ -303,6 +325,9 @@ class _Build:
             node.core_division = committed_core_division(
                 op, node.axes, self.deferred, self.division_is_fixed
             )
+            context = division_context(op, node=node)
+            if context is not None:
+                node.division_frame = context.frame()
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
                 node.writes_into = self.node_of[op._loop_carry_record.storage_name]
