@@ -67,6 +67,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     OpNode,
     OpaqueNode,
     ScatterNode,
+    coarse_tile_local,
     is_loop_carry_update,
     layout_facts,
     stick_host_dim,
@@ -331,6 +332,7 @@ class _Build:
                 op, axes, self.deferred, self.division_is_fixed
             ),
             division_frame=None if context is None else context.frame(),
+            coarse_tile_local=coarse_tile_local(op),
             pinned=True,
             position=depth,
             layout=op.layout,

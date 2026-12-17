@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, ClassVar
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
+from torch_spyre._inductor.optimizer.division_frame import (
+    CoarseTileLocal,
+    DivisionFrame,
+)
 from torch_spyre._inductor.optimizer.flags import Restriction
 
 if TYPE_CHECKING:
@@ -61,6 +64,7 @@ class Restickify(Step):
         Restriction.RESTICKIFY_PADDING_UNSPLIT
         | Restriction.ALIGNED_OWNERSHIP
         | Restriction.OVERLAPPING_WINDOW_UNSPLIT
+        | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
     # The op's iteration axes and its committed division; ``core_division`` is None when
     # the solve decides it.
@@ -76,6 +80,9 @@ class Restickify(Step):
     division_menu: "DivisionMenu | None" = None
     # What the op was divided by, for the rules that judge its split.
     division_frame: DivisionFrame | None = None
+    # The coarse-tile dims the op's loops tile; ``None`` for an op in no loop, or one
+    # whose tiling and division were chosen together.
+    coarse_tile_local: CoarseTileLocal | None = None
 
 
 @dataclass(eq=False, kw_only=True)
