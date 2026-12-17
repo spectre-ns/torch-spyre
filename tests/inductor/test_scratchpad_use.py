@@ -37,6 +37,7 @@ from torch._inductor.ir import (
     TensorBox,
 )
 
+from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
@@ -2247,7 +2248,6 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """The co-optimizing (joint CP-SAT) path also lets an input clone's last
         consumer name it as an in-place parent, with the merge gate populated
         (issue #3212). Mirrors the placement-path test above on the joint builder."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import BufferType
 
         x = self.rand_device((64, 1024))
@@ -2256,14 +2256,14 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[list] = []
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = cd_buffers_module.build_cd_bound_buffers
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(*a, **k):
+            out = orig(*a, **k)
+            captured.append(list(out[0]))
+            return out
 
-        with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+        with patch.object(cd_buffers_module, "build_cd_bound_buffers", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2272,7 +2272,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertTrue(captured, "_build_cd_bound_buffers was not called")
+        self.assertTrue(captured, "build_cd_bound_buffers was not called")
         edge_found = False
         for bufs in captured:
             input_clones = {b.name for b in bufs if b.boundary == BufferType.Input}
@@ -2396,8 +2396,6 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         Pins the ordering -- what the pinning sees at call time -- not the
         solver's eventual choice."""
         import inspect
-
-        import torch_spyre._inductor.optimizer.cd_buffers as cd_buffers_module
 
         x = self.rand_device((64, 1024))
 
@@ -2613,7 +2611,6 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         (joint CP-SAT) path: a returned buffer whose LX slot is reused in place must
         still be handed back to the caller intact (#3212)."""
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
 
@@ -2627,12 +2624,12 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = cd_buffers_module.build_cd_bound_buffers
 
-        def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+        def spy(*a, **k):
+            out = orig(*a, **k)
+            captured.append(list(out[0]))
+            return out
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2643,7 +2640,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+            with patch.object(cd_buffers_module, "build_cd_bound_buffers", spy):
                 with ts_inductor_config.patch(
                     lx_planning=True,
                     layout_solver="cpsat",
@@ -2921,17 +2918,16 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
         The assertions run inside the spy: the split space and the residency
         edges hold live Inductor IR, which needs the virtualized compile context
         that ``torch.compile`` tears down on exit."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         checked: set[str] = set()
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = cd_buffers_module.build_cd_bound_buffers
 
-        def spy(inner_self, *args, **kwargs):
-            buffers = orig(inner_self, *args, **kwargs)
-            self._check_buffers(buffers, checked)
-            return buffers
+        def spy(*args, **kwargs):
+            out = orig(*args, **kwargs)
+            self._check_buffers(out[0], checked)
+            return out
 
-        with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+        with patch.object(cd_buffers_module, "build_cd_bound_buffers", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="simulated_annealing",

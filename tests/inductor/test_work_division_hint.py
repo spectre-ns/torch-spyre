@@ -83,7 +83,6 @@ from torch_spyre._inductor.op_spec import (
 from torch_spyre._inductor.pass_utils import PerCoreView
 import torch_spyre._inductor.optimizer.buffer_reader as reader_module
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
-from torch_spyre._inductor.optimizer import division_inputs as division_inputs_module
 from torch_spyre._inductor.optimizer.buffer_reader import restickify_barrier
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
@@ -1001,11 +1000,10 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     allocator = allocator_module.CoOptimizingAllocator(FirstFitLayoutSolver, 256)
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
-    division_map = division_inputs_module.DivisionMap({}, set(), {})
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         mock_patch.object(
-            allocator, "_build_cd_bound_buffers", return_value=[]
+            allocator_module, "prepare_buffers", return_value=([], None)
         ) as build,
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
     ):
@@ -1014,7 +1012,9 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
             graph, program=program, lx_relayout_plans=[_relayout_plan()]
         )
     collect.assert_not_called()
-    build.assert_called_once_with(graph, {}, division_map, program=program)
+    build.assert_called_once()
+    assert build.call_args.args == (allocator._optimization_graph, graph)
+    assert build.call_args.kwargs["program"] is program
 
 
 @pytest.mark.parametrize(
