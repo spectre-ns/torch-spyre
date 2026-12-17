@@ -82,6 +82,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ReductionNode,
     ScanNode,
     ScatterNode,
+    TopKNode,
     layout_facts,
     restrictions,
 )
@@ -164,6 +165,17 @@ def make_reduction_op(ir):
     return ir.reduction("sum", [4], [128], lambda i, r: load([i[0], r[0]]))
 
 
+def make_topk_op(ir):
+    _, load = ir.input_buffer("a", [4, 128])
+    return ir.reduction(
+        "topk",
+        [4, 8],
+        [128],
+        lambda i, r: load([i[0], r[0]]),
+        reduction_type="topkvalue",
+    )
+
+
 def make_matmul_op(ir):
     _, load_x = ir.input_buffer("x", [8, 64, 128])
     _, load_y = ir.input_buffer("y", [8, 128, 256])
@@ -224,6 +236,7 @@ OPS = {
     OpaqueNode: make_host_op,
     PointwiseNode: make_pointwise_op,
     ReductionNode: make_reduction_op,
+    TopKNode: make_topk_op,
     MatmulNode: make_matmul_op,
     GatherNode: make_gather_op,
     ScatterNode: make_scatter_op,
@@ -275,6 +288,20 @@ def test_pointwise_node_reads_each_operand_in_read_order(ir, factory):
     assert [axis_dims(port) for port in node.inputs] == [{"d0": 0, "d1": 1}] * 2
     assert axis_dims(node.out) == {"d0": 0, "d1": 1}
     assert node.core_division is None and node.tiling is None and node.stick is None
+
+
+def test_a_topk_is_its_own_class_with_the_search_axis_a_reduction(ir, factory):
+    node = factory.make(make_topk_op(ir))
+    assert isinstance(node, TopKNode)
+    assert [(a.symbol.name, a.reduction) for a in node.axes] == [
+        ("d0", False),
+        ("d1", False),
+        ("d2", True),
+    ]
+    assert Restriction.TOPK_SPLITS in restrictions(node)
+    assert Restriction.TOPK_SPLITS not in restrictions(
+        factory.make(make_reduction_op(ir))
+    )
 
 
 def test_reduction_node_flags_its_reduction_axis(ir, factory):
@@ -422,6 +449,7 @@ def test_shared_classes_are_ordered_specific_before_broad():
         "GatherNode",
         "ScatterNode",
         "MatmulNode",
+        "TopKNode",
         "ReductionNode",
         "ScanNode",
         "PointwiseNode",
@@ -447,6 +475,12 @@ def test_shared_classes_are_ordered_specific_before_broad():
         (
             ReductionNode,
             Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT,
+        ),
+        (
+            TopKNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.TOPK_SPLITS,
         ),
         (
             GatherNode,

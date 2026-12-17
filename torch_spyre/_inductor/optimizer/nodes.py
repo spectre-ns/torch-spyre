@@ -53,6 +53,7 @@ from torch_spyre._inductor.pass_utils import (
     shared_indirect_data_syms,
     is_cpu_host_buffer,
     is_scan,
+    is_topk,
     op_read_writes,
     is_sparse_stl,
     stick_dims,
@@ -476,6 +477,18 @@ class ReductionNode(ComputeNode):
                 for i, dep in enumerate(others, start=1)
             ),
         }
+
+
+@dataclass(eq=False, kw_only=True)
+class TopKNode(ReductionNode):
+    """A top-k: the search axes stay whole and the output K axis splits only in the
+    factors that leave a core few enough results."""
+
+    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.TOPK_SPLITS
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return is_topk(op)
 
 
 @dataclass(eq=False, kw_only=True)
