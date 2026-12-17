@@ -966,7 +966,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-        prune: bool = False,
     ):
         """Joint core-division + LX-placement allocator.
 
@@ -981,7 +980,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 allocator without a valid factory.
             pre_optimization_passes: Graph passes applied before layout planning.
             post_optimization_passes: Graph passes applied after layout planning.
-            prune: Enable heuristic pruning of the core-division search space.
         """
         super().__init__(
             layout_planning=layout_planning,
@@ -992,7 +990,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Narrow the base's ``type[MemoryPlanSolver]`` annotation: the joint
         # entry point requires the core-division interface.
         self.layout_planning = layout_planning
-        self.prune = prune
         # The loop carries the last buffer build tied to their writers.
         self._carry_ownership = CarryOwnership()
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
@@ -1083,16 +1080,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _division_menus(self) -> DivisionMenus:
         """How the divisions the solve chooses from are read, as this solver asks
         for them."""
-        return DivisionMenus(
-            prune=self.prune, tilings_from_menu=self._tilings_from_menu
-        )
+        return DivisionMenus(tilings_from_menu=self._tilings_from_menu)
 
     @property
     def takes_span_overflow_tilings(self) -> bool:
         """Takes span-overflow menus (``plan_allocation``'s
-        ``span_overflow_menus``): it takes tilings off its menus, which are not
-        pruned around the committed split."""
-        return self._tilings_from_menu and not self.prune
+        ``span_overflow_menus``): it takes tilings off its menus."""
+        return self._tilings_from_menu
 
     @staticmethod
     def _direct_read_candidates_priced(
