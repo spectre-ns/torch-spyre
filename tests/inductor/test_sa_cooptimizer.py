@@ -52,7 +52,6 @@ import sympy
 
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import logging_utils
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer import sa_family as sa_module
 from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.optimizer.sa_family import (
@@ -2900,17 +2899,14 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
     """Only the annealer may choose a coarse tiling, and only with
     ``auto_coarse_tiling`` on."""
 
-    @staticmethod
-    def _allocator(layout_planning):
-        return allocator_module.CoOptimizingAllocator(
-            layout_planning=layout_planning, size=1
-        )
-
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):
         """Only a search that generates divisions can carry a ``TileSpec``:
         CP-SAT chooses tilings too, but off the menu."""
         from torch_spyre._inductor.optimizer.ortools_family import (
             OrToolsFamily,
+        )
+        from torch_spyre._inductor.optimizer.cd_buffers import (
+            solver_chooses_tilings,
         )
 
         for flag in (False, True):
@@ -2919,10 +2915,10 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
                 mock.patch.object(ts_config, "auto_coarse_tiling", flag),
             ):
                 self.assertEqual(
-                    self._allocator(SAFamily)._solver_chooses_tilings,
+                    solver_chooses_tilings(SAFamily),
                     flag,
                 )
-                self.assertFalse(self._allocator(OrToolsFamily)._solver_chooses_tilings)
+                self.assertFalse(solver_chooses_tilings(OrToolsFamily))
 
 
 def _run_buffer(name, position, space=None):
