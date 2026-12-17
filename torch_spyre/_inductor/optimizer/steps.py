@@ -22,6 +22,7 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
     from torch_spyre._inductor.work_division import Axis, CoreDivision
+    from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu
     from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 
@@ -62,6 +63,8 @@ class Restickify(Step):
     # How the op slices what it reads: a core-sliced resident source is safe to
     # read when this is the source's own partition.
     read_view: PerCoreView | None = None
+    # The divisions the solve chooses from, when the builder was asked for them.
+    division_menu: "DivisionMenu | None" = None
 
 
 @dataclass(eq=False, kw_only=True)
