@@ -42,6 +42,8 @@ class Restriction(Flag):
     # whole while config.disable_conv2d_spatial_split is set
     PADDED_POOL_SPATIAL = auto()  # a padded pool's padded output spatial dims stay
     # whole, or split only while each core keeps more outputs than the pad
+    MULTI_AXIS_REDUCTION_UNSPLIT = auto()  # a plain reduction over several axes splits
+    # none of them
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 
