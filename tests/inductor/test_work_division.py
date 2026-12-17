@@ -4687,11 +4687,14 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 },
                 facts,
             )
-            built = allocator._build_cd_bound_buffers(
+            built, carry = cd_buffers_module.build_cd_bound_buffers(
+                allocator._optimization_graph,
                 graph,
                 {},
                 division_inputs_module.DivisionMap(divisions, set()),
                 program=program,
+                size=allocator.size,
+                layout_planning=allocator.layout_planning,
             )
             solver = BufferedFamily(
                 allocator.layout_planning(
@@ -4706,7 +4709,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for name, plan in plans.items():
                 if solved[name].address is not None:
                     allocator_module._assert_drain_division_pairs(
-                        allocator._carry_ownership, solved[name], solved, plan
+                        carry, solved[name], solved, plan
                     )
             sog = SpyreOptimizationGraph()
             for buffer in solved.values():
