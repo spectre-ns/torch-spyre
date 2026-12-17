@@ -57,7 +57,9 @@ class CopyOut(Step):
 class Restickify(Step):
     # A pinned restickify op the builder turned into a step is judged by the same
     # rule a pointwise node is.
-    RESTRICTIONS: ClassVar[Restriction] = Restriction.RESTICKIFY_PADDING_UNSPLIT
+    RESTRICTIONS: ClassVar[Restriction] = (
+        Restriction.RESTICKIFY_PADDING_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+    )
     # The op's iteration axes and its committed division; ``core_division`` is None when
     # the solve decides it.
     axes: tuple["Axis", ...] = ()

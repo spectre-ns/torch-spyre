@@ -583,6 +583,7 @@ def test_shared_classes_are_ordered_specific_before_broad():
             Restriction.WHOLE_STICKS
             | Restriction.POINTWISE_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP
             | Restriction.RESTICKIFY_PADDING_UNSPLIT,
         ),
         (
@@ -590,18 +591,21 @@ def test_shared_classes_are_ordered_specific_before_broad():
             Restriction.WHOLE_STICKS
             | Restriction.MATMUL_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP
             | Restriction.ENCODED_K_UNSPLIT,
         ),
         (
             ReductionNode,
             Restriction.WHOLE_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP
             | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
         ),
         (
             TopKNode,
             Restriction.WHOLE_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP
             | Restriction.TOPK_SPLITS,
         ),
         (
@@ -609,13 +613,15 @@ def test_shared_classes_are_ordered_specific_before_broad():
             Restriction.WHOLE_STICKS
             | Restriction.INDIRECT_ACCESS
             | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP
             | Restriction.RESTICKIFY_PADDING_UNSPLIT,
         ),
         (
             ScatterNode,
             Restriction.WHOLE_STICKS
             | Restriction.INDIRECT_ACCESS
-            | Restriction.PADDED_REDUCTION_UNSPLIT,
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP,
         ),
     ],
     ids=lambda value: getattr(value, "__name__", None),
