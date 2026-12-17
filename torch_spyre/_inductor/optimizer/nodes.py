@@ -475,11 +475,18 @@ class MatmulNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ReductionNode(ComputeNode):
-    RESTRICTIONS = ComputeNode.COMMON_RESTRICTIONS | Restriction.WHOLE_STICKS
+    RESTRICTIONS = (
+        ComputeNode.COMMON_RESTRICTIONS
+        | Restriction.WHOLE_STICKS
+        | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT
+    )
     # The first read; ``None`` for a reduction that reads nothing, as one over an
     # empty input does once Inductor drops the read of no elements.
     src: InPort | None = None
     others: tuple[InPort, ...] = ()  # the reads after the first: a conv's weights
+    # The dims a cross-shard ring reduction splits (sharded_hbm), ``None`` when the
+    # op is not one.
+    ring_pinned_syms: frozenset[sympy.Symbol] | None = None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -499,7 +506,19 @@ class ReductionNode(ComputeNode):
                 _in_port(f"other{i}", i, dep, op, axes)
                 for i, dep in enumerate(others, start=1)
             ),
+            "ring_pinned_syms": (
+                frozenset(getattr(op, "shard_pinned_splits", None) or {})
+                if getattr(op, "shard_ring_reduction", False)
+                else None
+            ),
         }
+
+
+# The reductions with a class of their own have their own blocking or combine rules,
+# so the rule for plain reductions does not apply to them.
+STRUCTURED_REDUCTION_RESTRICTIONS = (
+    ReductionNode.RESTRICTIONS & ~Restriction.MULTI_AXIS_REDUCTION_UNSPLIT
+)
 
 
 @dataclass(eq=False, kw_only=True)
@@ -507,7 +526,7 @@ class TopKNode(ReductionNode):
     """A top-k: the search axes stay whole and the output K axis splits only in the
     factors that leave a core few enough results."""
 
-    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.TOPK_SPLITS
+    RESTRICTIONS = STRUCTURED_REDUCTION_RESTRICTIONS | Restriction.TOPK_SPLITS
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -700,7 +719,7 @@ class WindowedReductionNode(ReductionNode):
     depthwise convolution with non-zero padding."""
 
     RESTRICTIONS = (
-        ReductionNode.RESTRICTIONS
+        STRUCTURED_REDUCTION_RESTRICTIONS
         | Restriction.WINDOW_UNSPLIT
         | Restriction.STRIDED_SPATIAL_UNSPLIT
         | Restriction.PADDED_POOL_SPATIAL
@@ -749,7 +768,7 @@ class KeepByIndexNode(ReductionNode):
     """A keep_by_index or mask_by_index: ``others`` holds the indices operand."""
 
     RESTRICTIONS = (
-        ReductionNode.RESTRICTIONS
+        STRUCTURED_REDUCTION_RESTRICTIONS
         | Restriction.KEEP_BY_INDEX_K_SPLIT
         | Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT
         | Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT

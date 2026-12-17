@@ -44,6 +44,8 @@ class Restriction(Flag):
     # whole, or split only while each core keeps more outputs than the pad
     PADDED_CONV_SPATIAL = auto()  # a padded depthwise convolution's channel and
     # padded output spatial dims stay whole
+    MULTI_AXIS_REDUCTION_UNSPLIT = auto()  # a plain reduction over several axes splits
+    # none of them
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

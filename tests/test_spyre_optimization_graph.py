@@ -593,7 +593,9 @@ def test_shared_classes_are_ordered_specific_before_broad():
         ),
         (
             ReductionNode,
-            Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT,
+            Restriction.WHOLE_STICKS
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
         ),
         (
             TopKNode,
