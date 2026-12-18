@@ -208,10 +208,11 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
     solver.plan_layout_and_core_divisions.return_value = [
         SimpleNamespace(lx_relayout_plans=[object()])
     ]
-    allocator = allocator_module.CoOptimizingAllocator(
+    allocator = allocator_module.ScratchpadAllocator(
         # Never built: the test hands _solve the mock directly.
         layout_planning=allocator_module.SAFamily,
         size=0,
+        joint=True,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
     allocator._hardware = SPYRE_V1
@@ -1541,7 +1542,6 @@ class TestSelectAllocator(unittest.TestCase):
 
     def test_dispatch_by_config(self):
         from torch_spyre._inductor.scratchpad.allocator import (
-            CoOptimizingAllocator,
             ScratchpadAllocator,
             select_allocator,
         )
@@ -1591,7 +1591,7 @@ class TestSelectAllocator(unittest.TestCase):
         ):
             if _HAS_ORTOOLS:
                 a = select_allocator()
-                self.assertIsInstance(a, CoOptimizingAllocator)
+                self.assertTrue(a.joint)
                 self.assertIs(a.layout_planning, OrToolsFamily)
             else:
                 with self.assertRaises(ValueError):
@@ -1624,7 +1624,7 @@ class TestSelectAllocator(unittest.TestCase):
             layout_solver="simulated_annealing", co_optimizing_lx_planning=True
         ):
             a = select_allocator()
-            self.assertIsInstance(a, CoOptimizingAllocator)
+            self.assertTrue(a.joint)
             self.assertEqual(a.layout_planning, SAFamily)
 
         # Without co-optimization the same config value selects the layout-only
@@ -2218,7 +2218,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             # This test targets the base placement allocator's
             # ``placement_buffers``; with co-optimization now the default,
             # pin the joint path off so ``select_allocator`` does not route to
-            # ``CoOptimizingAllocator`` (whose builder is ``_build_cd_bound_buffers``).
+            # the joint ``ScratchpadAllocator`` (whose builder is ``_build_cd_bound_buffers``).
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
             ):
@@ -2500,7 +2500,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             with patch.object(allocator_module, "placement_buffers", spy):
                 # Base placement path targeted (see the input-clone test above);
                 # pin the joint path off so the default co-optimization flip does
-                # not route to ``CoOptimizingAllocator``.
+                # not route to the joint ``ScratchpadAllocator``.
                 with ts_inductor_config.patch(
                     lx_planning=True, co_optimizing_lx_planning=False
                 ):
@@ -2578,7 +2578,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             with patch.object(allocator_module, "placement_buffers", spy):
                 # Base placement path targeted (see the input-clone test above);
                 # pin the joint path off so the default co-optimization flip does
-                # not route to ``CoOptimizingAllocator``.
+                # not route to the joint ``ScratchpadAllocator``.
                 with ts_inductor_config.patch(
                     lx_planning=True, co_optimizing_lx_planning=False
                 ):
@@ -2769,7 +2769,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             # As in the positive sibling: this targets the base placement
             # allocator's ``placement_buffers``, so pin the co-optimizing
             # path off; otherwise ``select_allocator`` routes to
-            # ``CoOptimizingAllocator`` (builder ``_build_cd_bound_buffers``)
+            # the joint ``ScratchpadAllocator`` (builder ``_build_cd_bound_buffers``)
             # and nothing is captured.
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False

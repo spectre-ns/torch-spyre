@@ -365,8 +365,8 @@ Scratchpad planning has three layers with separate concerns:
 
 `ScratchpadAllocator` runs pre-passes (clone insertion), gathers
 `LifetimeBoundBuffer`s, hands them to a pluggable solver, then writes the
-chosen LX addresses onto buffer layouts. `CoOptimizingAllocator`
-extends this flow with a split-search step before the solver runs.
+chosen LX addresses onto buffer layouts. With `joint=True` it extends this flow
+with a split-search step before the solver runs.
 :::
 
 The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
@@ -381,7 +381,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
+| `allocator.py` | `ScratchpadAllocator` (placement only, or joint with `joint=True`) and the buffer construction around it |
 | `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks, the in-place gates and `read_solve_facts` |
 | `optimizer/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `optimizer/solver_inputs.py` | `placement_buffers`, the placement solver's buffers built from the facts the graph holds |
@@ -704,7 +704,7 @@ a warning and falls back to first-fit placement, so a `"cpsat"` request
 without co-optimization always degrades to a correct plan. Without
 co-optimization the CP-SAT solver only *places* buffers on each op's
 pre-determined core division; with `co_optimizing_lx_planning` it is driven
-by the joint `CoOptimizingAllocator` (below), which additionally chooses
+by the joint `ScratchpadAllocator` (`joint=True`, below), which additionally chooses
 each op's core division -- see [The co-optimizer](co_optimizer.md) for what
 happens to that fallback when `ortools` is missing *and* co-optimization is
 requested.
@@ -773,7 +773,7 @@ Work division optimizes each op independently for parallelism. Adjacent
 ops sharing a buffer can get different splits (different shapes mean
 different optimal decompositions), which triggers `core_div_mismatch`
 and disqualifies the shared buffer from LX even when it would have fit.
-`CoOptimizingAllocator` (the default; gated by
+The joint `ScratchpadAllocator` (the default; gated by
 `config.co_optimizing_lx_planning`, env var `CO_OPTIMIZING_LX_PLANNING`)
 treats split choices and LX placement jointly instead of leaving this
 interaction to two independent passes. See [The co-optimizer](co_optimizer.md)
@@ -851,7 +851,7 @@ compact the address space. Allocate/deallocate cycles fragment LX.
 
 ### Co-optimization is still limited
 
-`CoOptimizingAllocator` implements the joint
+The joint `ScratchpadAllocator` implements the joint
 work-division + LX planning idea. It searches pointwise dim-flips, the
 matmuls' tilings offered to neighbours, cross-matmul split transfer, and a
 shared batch-major `B/M` split for matmuls and reductions. It still never

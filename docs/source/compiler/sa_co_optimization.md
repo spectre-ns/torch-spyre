@@ -13,7 +13,7 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SAFamily)`. `SAFamily` is a solver family, as
+`ScratchpadAllocator(layout_planning=SAFamily, joint=True)`. `SAFamily` is a solver family, as
 `OrToolsFamily` is (`family_for("simulated_annealing", hardware)`). The allocator builds one
 `CoreDivisionBuffer` per graph buffer — carrying the candidate division menu, the
 `cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
@@ -313,7 +313,7 @@ around.
 
 ## The objective
 
-**`cost_expr`** is `CoOptimizingAllocator._solve`'s symbolic prediction for the whole graph —
+**`cost_expr`** is `ScratchpadAllocator._solve`'s symbolic prediction for the whole graph —
 `sympy.sympify(predict_by_bundle(graph.operations, op_features, params=_COST_PARAMS))`, built from
 every buffer's own `sym_is_lx`/`sym_core_divs` (the same symbols the CP-SAT engine's cost
 expression is built from). `encode` carries it and `solve` compiles it once, per

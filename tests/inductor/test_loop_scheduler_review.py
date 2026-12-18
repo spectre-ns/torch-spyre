@@ -417,14 +417,20 @@ def test_deferred_division_when_the_solve_fails(case):
         # Nothing the pass recorded is left undecided.
         assert not work_division.deferred_work_division(graph)
 
+    real_solve = allocator_module.ScratchpadAllocator._solve
+
     def fail(self, solver, graph, **kwargs):
-        raise allocator_module.SolveError("forced by the test")
+        # Only the joint solve fails; the first-fit fallback it falls back to is
+        # the same class, and plans.
+        if self.joint:
+            raise allocator_module.SolveError("forced by the test")
+        return real_solve(self, solver, graph, **kwargs)
 
     @contextlib.contextmanager
     def patch():
         with (
             mock.patch.object(allocator_module, "divide_deferred_ops", divide_all),
-            mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail),
+            mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail),
         ):
             yield
 

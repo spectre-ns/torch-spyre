@@ -51,12 +51,11 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.timing_recorder import RECORDER
 from torch_spyre._inductor.scratchpad.allocator import (
     _TIMED_HOOKS,
-    CoOptimizingAllocator,
     ScratchpadAllocator,
     _time_hooks,
 )
 
-TIMED_CLASSES = (ScratchpadAllocator, CoOptimizingAllocator)
+TIMED_CLASSES = (ScratchpadAllocator,)
 
 
 def regions(events):

@@ -93,7 +93,7 @@ from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.optimizer.solver_inputs import cd_parent_relayout_candidates
@@ -4213,7 +4213,7 @@ class TestSpanFloors(unittest.TestCase):
         op = _computed_buffer((8,), name="infeasible_floors")
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1, joint=True)
         with self._context_inputs(
             op,
             {o: 8, r0: 8, r1: 8},
@@ -4610,7 +4610,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
@@ -5113,7 +5113,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         storage._loop_carry_record = record
         self.update._loop_carry_record = record
         self.graph.graph_outputs = [TensorBox(StorageBox(self.update))]
-        self.allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        self.allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1, joint=True)
         self.residency = {"storage": None}
 
     def _op(self, name, reads, size=SHAPE, body=Pointwise):
@@ -5391,7 +5391,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         op = _computed_buffer((2, 128, 1024), name="direct_read_restickify")
         op._read_copy_elision_record = MagicMock()
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1, joint=True)
         fixed = CoreDivisionAndTiling(splits={head: 2, sequence: 16})
 
         with (
@@ -5512,7 +5512,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         rw = MagicMock()
         rw.writes = [MagicMock(index=0)]
         rw.reads = []
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1, joint=True)
 
         fixed = CoreDivisionAndTiling(splits={1: 2})
         with (
@@ -5552,7 +5552,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         batch, m = _isym("batch"), _isym("m")
         op = _computed_buffer((4, 64), name="over_budget_out")
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1, joint=True)
         over_budget = {batch: 4, m: 16}  # 64 cores against a 32-core budget
         rw = MagicMock(
             writes=[MemoryDep(op.name, 64 * batch + m, (batch, m), (4, 64))],
@@ -5629,7 +5629,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
 
     def test_solve_decides_work_division_matches_select_allocator(self):
         """The predicate holds exactly where ``select_allocator`` builds a
-        ``CoOptimizingAllocator`` that chooses every split itself, and never
+        the joint ``ScratchpadAllocator`` that chooses every split itself, and never
         when LX planning is off or the config is refused."""
         from torch_spyre._inductor.optimizer import ortools_family
 
@@ -5669,7 +5669,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 except ValueError:
                     # Refused: the compile fails and nothing is planned.
                     allocator = None
-                expected = lx_planning and isinstance(allocator, CoOptimizingAllocator)
+                expected = lx_planning and allocator is not None and allocator.joint
                 self.assertEqual(
                     allocator_module.solve_decides_work_division(), expected
                 )
@@ -5993,7 +5993,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
 
     def setUp(self):
         self.m, self.n = _isym("m"), _isym("n")
-        self.allocator = CoOptimizingAllocator(MagicMock(), size=1)
+        self.allocator = ScratchpadAllocator(MagicMock(), size=1, joint=True)
 
     def test_consumer_map(self):
         """Only direct readers of an fp8 matmul are aligned; operand producers
@@ -6154,7 +6154,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                 qa, qb, scale_a=sa, scale_b=sb, bias=bias, out_dtype=torch.float16
             )
 
-        plan = allocator_module.CoOptimizingAllocator.plan_allocation
+        plan = allocator_module.ScratchpadAllocator.plan_allocation
         planned = []
 
         def plan_and_record(allocator, graph, **kwargs):
@@ -6183,7 +6183,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                     wraps=lx_relayout.demote_lx_relayout_group,
                 ) as demote,
                 patch.object(
-                    allocator_module.CoOptimizingAllocator,
+                    allocator_module.ScratchpadAllocator,
                     "plan_allocation",
                     plan_and_record,
                 ),
