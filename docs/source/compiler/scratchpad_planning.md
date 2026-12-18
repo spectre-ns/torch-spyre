@@ -415,10 +415,10 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    rest it can fit; whatever is left gets `address=None` and stays on HBM.
 4. **Apply the plan.** The solver's choices are read onto the optimization
    graph, and `apply_plan` (`optimizer/apply_plan.py`) writes it into the
-   lowered graph: the coarse tilings, the work divisions, then, once
-   `check_decisions` has passed, each placement as
+   lowered graph: the coarse tilings, the work divisions, then each placement as
    `layout.allocation["lx"] = addr` on the buffer's `FixedTiledLayout`, and the
-   relayout copies. A plan that breaks a rule raises `RuleViolation`.
+   relayout copies. `check_decisions` (`optimizer/check.py`) judges a plan
+   against the rules, and the tests run it on every plan; a compile does not.
 5. **Post-passes.** Reserved for solver-driven graph mutations such as op
    re-ordering. Output-boundary cloning already runs as part of the apply:
    `apply_plan` calls

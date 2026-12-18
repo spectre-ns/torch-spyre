@@ -35,7 +35,7 @@ from torch_spyre._inductor.optimizer.apply_plan import (
     _name_copy_outs,
     apply_plan,
 )
-from torch_spyre._inductor.optimizer.check import RuleViolation
+from torch_spyre._inductor.optimizer.check import RuleViolation, check_decisions
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
     OutPort,
@@ -149,13 +149,23 @@ def test_apply_plan_writes_each_resident_nodes_offset_and_view():
     assert lowering.layouts["n1"].allocation == {}
 
 
-def test_a_plan_that_breaks_a_rule_raises_and_writes_nothing():
+def test_the_check_judges_a_plan_that_breaks_a_rule():
+    graph, (a, _, _) = chain()
+    view = PerCoreView((), (), num_cores=1)
+    a.resident, a.offset, a.footprint, a.view = True, 1024, 128, view
+    assert [v.rule for v in check_decisions(graph, HARDWARE)] == ["lx_fit"]
+
+
+def test_a_test_plan_that_breaks_a_rule_raises_and_writes_nothing():
+    """The allocator's apply is checked under the test fixture, as the compile was."""
+    from torch_spyre._inductor.scratchpad import allocator
+
     graph, (a, _, _) = chain()
     view = PerCoreView((), (), num_cores=1)
     a.resident, a.offset, a.footprint, a.view = True, 1024, 128, view
     lowering = lowering_of(graph)
     with pytest.raises(RuleViolation) as caught:
-        apply_plan(graph, lowering, HARDWARE)
+        allocator.apply_plan(graph, lowering, HARDWARE)
     assert [v.rule for v in caught.value.violations] == ["lx_fit"]
     assert lowering.layouts["n0"].allocation == {}
 

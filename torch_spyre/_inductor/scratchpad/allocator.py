@@ -611,8 +611,7 @@ class ScratchpadAllocator:
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
         """Read the solver's plan onto the optimization graph and apply it to
-        ``graph``. ``apply_plan`` checks every decision and raises
-        ``RuleViolation`` on a plan that breaks a rule."""
+        ``graph``."""
         assert self._optimization_graph is not None and self._hardware is not None
         read_back_allocation(
             self._optimization_graph,

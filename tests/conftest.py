@@ -52,8 +52,7 @@ def unmatched_op_reports(monkeypatch):
     """Fail a test whose compile plans LX over an op no node class matches.
 
     Production only logs a warning. A test that means to provoke one requests this
-    fixture and clears the list. A plan that breaks a rule needs no fixture: it
-    raises ``RuleViolation``.
+    fixture and clears the list.
     """
     found: list = []
     allocator = sys.modules.get("torch_spyre._inductor.scratchpad.allocator")
@@ -74,6 +73,47 @@ def unmatched_op_reports(monkeypatch):
     assert not found, "no node class matches: " + "; ".join(
         f"{name} ({kind})" for name, kind in found[:10]
     )
+
+
+@pytest.fixture(autouse=True)
+def plans_pass_the_check(monkeypatch):
+    """Judge every plan the allocator applies with ``check_decisions``.
+
+    A compile does not run the check. A test that plans LX does, at the point the
+    apply used to: after the views are on the graph and before the offsets are
+    written, so a plan that breaks a rule raises ``RuleViolation`` and fails the
+    test. It covers every solver family and the pinned first-fit and best-fit
+    plans, whatever the test compiles.
+    """
+    try:
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+        from torch_spyre._inductor.optimizer.check import (
+            RuleViolation,
+            check_decisions,
+        )
+        from torch_spyre._inductor.scratchpad import allocator
+    except ImportError:
+        yield
+        return
+    real_apply = allocator.apply_plan
+
+    def apply_checked(graph, lowering, hardware):
+        real_write = apply_plan_module._write_offsets_and_clones
+
+        def check_then_write(graph_, lowering_, editor, drain_plans):
+            violations = check_decisions(graph_, hardware)
+            if violations:
+                raise RuleViolation(violations)
+            return real_write(graph_, lowering_, editor, drain_plans)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                apply_plan_module, "_write_offsets_and_clones", check_then_write
+            )
+            return real_apply(graph, lowering, hardware)
+
+    monkeypatch.setattr(allocator, "apply_plan", apply_checked)
+    yield
 
 
 def _device_in_stream_error() -> bool:

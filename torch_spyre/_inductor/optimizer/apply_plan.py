@@ -66,7 +66,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     LifetimeBoundBuffer,
 )
-from torch_spyre._inductor.optimizer.check import RuleViolation, check_decisions
 from torch_spyre._inductor.optimizer.graph import InPort, SpyreOptimizationGraph
 from torch_spyre._inductor.work_division import CoreDivision
 from torch_spyre._inductor.optimizer.hardware import Hardware
@@ -106,9 +105,9 @@ def apply_plan(
 
     It writes the coarse tilings and the work divisions first, because the views
     LX holds each value under follow from the committed divisions. It then puts
-    those views on the graph, checks every decision, and only then writes the
-    offsets, the clones that carry them, and the relayout copies. A plan the check
-    rejects raises ``RuleViolation``, which fails the compile.
+    those views on the graph, and then writes the offsets, the clones that carry
+    them, and the relayout copies. ``check_decisions`` judges the plan this
+    writes; the tests run it between the views and the offsets (``tests/conftest.py``).
     """
     with timing_recorder.stage("stage:Scratchpad:apply_plan"):
         _assert_same_ops(graph, lowering)
@@ -128,10 +127,6 @@ def apply_plan(
             _write_views(graph, lowering, drain_plans)
             _stage_collective_outputs(graph, lowering, hardware)
         _write_read_views(graph, lowering)
-        with timing_recorder.stage("stage:Scratchpad:check_plan"):
-            violations = check_decisions(graph, hardware)
-        if violations:
-            raise RuleViolation(violations)
         _write_offsets_and_clones(graph, lowering, editor, drain_plans)
         materialize_lx_relayouts(lowering, relayout_plans)
 
