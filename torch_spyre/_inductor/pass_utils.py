@@ -119,6 +119,7 @@ from .pass_counters import (
     READ_WRITES_REQUESTS,
 )
 from .provenance import preserve_provenance
+from .stick_directives import LAYOUT_DIRECTIVE_ATTR, RESTICKIFY_DIRECTIVE_ATTR
 from .views import (
     AlignmentInputs,
     build_alignment_inputs,
@@ -177,6 +178,11 @@ _SPYRE_METADATA_ATTRS = (
     # Marks the relayout copy that feeds a gather; span-overflow planning finds
     # the copy by this tag, so a rebuild of it must keep the tag.
     INDIRECT_RELAYOUT_ATTR,
+    # The stick directives the beam search and the restickify passes stamp on an
+    # op. The optimization graph reads them off the ops it is built from, so a
+    # rebuild must keep them.
+    LAYOUT_DIRECTIVE_ATTR,
+    RESTICKIFY_DIRECTIVE_ATTR,
 )
 
 

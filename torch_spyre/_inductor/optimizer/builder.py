@@ -38,6 +38,10 @@ from torch_spyre._inductor.pass_utils import (
     trip_count_estimate,
     try_device_coordinates,
 )
+from torch_spyre._inductor.stick_directives import (
+    layout_directive,
+    restickify_directive,
+)
 from torch_spyre._inductor.optimizer.buffer_reader import read_solve_facts
 from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
 from torch_spyre._inductor.optimizer.division_pairs import read_division_pairs
@@ -290,6 +294,7 @@ class _Build:
             assert isinstance(node, InputNode)
             if name not in graph_inputs:
                 node.resident = False
+            node.layout_directive = layout_directive(buffer)
             node.stick = self._stick(node)
             self.graph.add(node)
             self.node_of[name] = node
@@ -304,7 +309,9 @@ class _Build:
             # The rest of the graph is still planned: the op's output stays in HBM.
             self.unmatched.append((op.get_name(), type(op).__name__))
             node = OpaqueNode.from_ir(op, self.factory)
+        node.restickify_directive = restickify_directive(op)
         node.loop_path = counted_loop_path(op)
+        node.layout_directive = layout_directive(op)
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
             node.core_division = committed_core_division(
@@ -336,6 +343,7 @@ class _Build:
             pinned=True,
             position=depth,
             layout=op.layout,
+            directive=restickify_directive(op),
         )
         self.graph.add_pinned_step(step)
         self.step_of[op.get_name()] = step

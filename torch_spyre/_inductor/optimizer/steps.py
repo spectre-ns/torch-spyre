@@ -26,6 +26,7 @@ from torch_spyre._inductor.optimizer.flags import Restriction
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+    from torch_spyre._inductor.stick_directives import RestickifyDirective
     from torch_spyre._inductor.work_division import Axis, CoreDivision
     from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu
     from torch_spyre._inductor.optimizer.tiling import TileSpec
@@ -83,6 +84,9 @@ class Restickify(Step):
     # The coarse-tile dims the op's loops tile; ``None`` for an op in no loop, or one
     # whose tiling and division were chosen together.
     coarse_tile_local: CoarseTileLocal | None = None
+    # The beam decision the step serves; ``None`` for a restickify a later pass
+    # planned.
+    directive: "RestickifyDirective | None" = None
 
 
 @dataclass(eq=False, kw_only=True)

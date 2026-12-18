@@ -4432,3 +4432,35 @@ def test_add_of_a_slice_of_the_first_plane_and_the_transpose_of_another(
         x3,
         y3,
     )
+
+
+def test_the_beam_decisions_are_pinned_in_the_optimization_graph():
+    """finalize_layouts records the beam's layouts and restickifies as directives,
+    and LX planning pins them: each restickify step serves one."""
+    from torch_spyre._inductor.optimizer.steps import Restickify
+    from torch_spyre._inductor.scratchpad import allocator
+    from torch_spyre._inductor.stick_directives import restickify_directives
+
+    graphs = []
+    apply_plan = allocator.apply_plan
+
+    def capturing_apply(graph, lowering, hardware):
+        graphs.append((graph, tuple(restickify_directives(lowering))))
+        return apply_plan(graph, lowering, hardware)
+
+    a, x = torch.randn(S, S), torch.randn(S, S)
+    with (
+        config.patch(lx_planning=True),
+        patch.object(allocator, "apply_plan", capturing_apply),
+    ):
+        compare_with_cpu(lambda a, x: a.t() + x, a, x)
+
+    assert graphs, "LX planning did not apply a plan"
+    for graph, directives in graphs:
+        steps = [step for step in graph.order if isinstance(step, Restickify)]
+        assert steps and all(step.directive is not None for step in steps)
+        assert {id(s.directive) for s in steps} == {id(d) for d in directives}
+        pinned = [node for node in graph.nodes if node.layout_directive is not None]
+        assert pinned and all(
+            node.layout_directive.source == "beam search" for node in pinned
+        )
