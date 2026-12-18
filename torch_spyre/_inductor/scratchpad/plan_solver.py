@@ -980,6 +980,15 @@ class MemoryPlanSolver(ABC):
         return False
 
     @classmethod
+    def places_without_search(cls) -> bool:
+        """Places each buffer by one greedy pass over the committed divisions,
+        with no search: first-fit and best-fit. The allocator reads what it
+        places onto the optimization graph before it asks whether any decision is
+        left to solve (``SpyreOptimizationGraph.under_constrained``), and for such
+        a solver none is."""
+        return False
+
+    @classmethod
     @abstractmethod
     def supports_paired_buffers(cls) -> bool:
         """Places a committed LX relayout's source and destination as a pair

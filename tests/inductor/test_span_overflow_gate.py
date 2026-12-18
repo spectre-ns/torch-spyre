@@ -857,6 +857,13 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
         ),
         # The build reads the lowering, which is not under test here.
         mock.patch.object(allocator_module, "Builder"),
+        # The stand-in graph has nothing open of its own; the solve is what it reaches.
+        mock.patch.object(
+            SpyreOptimizationGraph,
+            "under_constrained",
+            new_callable=mock.PropertyMock,
+            return_value=True,
+        ),
         pytest.raises(StopIteration),
     ):
         allocator.plan_allocation(
