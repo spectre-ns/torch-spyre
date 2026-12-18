@@ -179,8 +179,13 @@ def test_a_solve_without_a_plan_names_the_rules_behind_its_model():
     from ortools.sat.python import cp_model
 
     from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
-    from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+    from torch_spyre._inductor.scratchpad.plan_solver import (
+        InfeasiblePlan,
+        SolveError,
+    )
 
+    # A proof of infeasibility is still a SolveError, so it is answered as one.
+    assert issubclass(InfeasiblePlan, SolveError)
     family = _family()
     enc = family.encode(_buffers(), None)
     with (
@@ -190,8 +195,38 @@ def test_a_solve_without_a_plan_names_the_rules_behind_its_model():
         mock.patch.object(cp_model.CpSolver, "WallTime", return_value=0.0),
         mock.patch.object(cp_model.CpSolver, "StatusName", return_value="INFEASIBLE"),
     ):
-        with pytest.raises(SolveError, match="constraints by rule: .*lx_no_overlap"):
+        with pytest.raises(
+            InfeasiblePlan, match="constraints by rule: .*lx_no_overlap"
+        ):
             family.solve(enc, _settings())
+
+
+@needs_ortools
+def test_a_solve_out_of_time_is_not_a_proof_of_infeasibility():
+    """``UNKNOWN`` proves nothing: it is a plain ``SolveError``, not an
+    ``InfeasiblePlan``."""
+    from unittest import mock
+
+    from ortools.sat.python import cp_model
+
+    from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
+    from torch_spyre._inductor.scratchpad.plan_solver import (
+        InfeasiblePlan,
+        SolveError,
+    )
+
+    family = _family()
+    enc = family.encode(_buffers(), None)
+    with (
+        mock.patch.object(
+            OrToolsFamily, "_solve_and_record", return_value=cp_model.UNKNOWN
+        ),
+        mock.patch.object(cp_model.CpSolver, "WallTime", return_value=0.0),
+        mock.patch.object(cp_model.CpSolver, "StatusName", return_value="UNKNOWN"),
+    ):
+        with pytest.raises(SolveError, match="UNKNOWN without a plan") as raised:
+            family.solve(enc, _settings())
+    assert not isinstance(raised.value, InfeasiblePlan)
 
 
 @needs_ortools

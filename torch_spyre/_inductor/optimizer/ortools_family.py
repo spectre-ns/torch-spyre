@@ -164,6 +164,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
     LifetimeBoundBuffer,
+    InfeasiblePlan,
     RelayoutCopyBuffer,
     SolveError,
     BufferType,
@@ -214,6 +215,21 @@ _COPY_OUT_IN_HBM = Rule.COPY_OUT_IN_HBM.name
 
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
+
+
+def _no_plan(
+    solver: "cp_model.CpSolver", status: int, stage: str, model: "TaggedModel"
+) -> SolveError:
+    """The error for a solve that ended without a plan. ``INFEASIBLE`` is a proof
+    that none exists (:class:`InfeasiblePlan`); any other status, ``UNKNOWN`` when
+    the time ran out first, proves nothing and is a plain ``SolveError``."""
+    message = (
+        f"CP-SAT returned {solver.StatusName(status)} without a plan "
+        f"after {solver.WallTime():.2f}s{stage}; {model.rules()}"
+    )
+    if status == cp_model.INFEASIBLE:
+        return InfeasiblePlan(message)
+    return SolveError(message)
 
 
 def _exclusions(buffers: Sequence[LifetimeBoundBuffer], capacity_bytes: int) -> dict:
@@ -1089,10 +1105,7 @@ class OrToolsFamily:
         """Solve the model whose objective is the lowered cost expression."""
         status = self._solve_and_record(solver, model, objective=True)
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            raise SolveError(
-                f"CP-SAT returned {solver.StatusName(status)} without a plan "
-                f"after {solver.WallTime():.2f}s; {model.rules()}"
-            )
+            raise _no_plan(solver, status, "", model)
         if (
             config.enable_uniqueness_check
             and status == cp_model.OPTIMAL
@@ -1869,10 +1882,7 @@ class OrToolsFamily:
         def _solve_stage(stage: str) -> int:
             result = self._solve_and_record(solver, model, stage=stage)
             if result not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                raise SolveError(
-                    f"CP-SAT returned {solver.StatusName(result)} without a plan "
-                    f"after {solver.WallTime():.2f}s ({stage}); {model.rules()}"
-                )
+                raise _no_plan(solver, result, f" ({stage})", model)
             return result
 
         if enc.priced:
