@@ -96,8 +96,8 @@ from .loop_node import flat_view, move_after, move_before
 from .insert_restickify import (
     _create_restickify_node,
     _fixed_tiled,
-    RestickifyArgInfo,
 )
+from .stick_directives import NONSTICK_DIM_ORDER, RestickifyDirective
 from .ir import FixedTiledLayout
 from . import config
 from .logging_utils import get_inductor_logger
@@ -1275,11 +1275,12 @@ def _insert_mutation_relayout_copy(
 
     # Step 1: copy-in: target (current layout) -> buf_tmp (required_stl).
     _, buf_tmp = _create_restickify_node(
-        RestickifyArgInfo(
-            arg_name=target_name,
-            dep_index=None,
-            occurrence=0,
-            target_layout=buf_tmp_layout,
+        RestickifyDirective(
+            mutation_op.get_name(),
+            target_name,
+            0,
+            buf_tmp_layout,
+            source=NONSTICK_DIM_ORDER,
         ),
         mutation_op,
     )
@@ -1310,11 +1311,12 @@ def _insert_mutation_relayout_copy(
     # Step 3: copy-back: buf_tmp (required_stl) -> target_buf (original layout).
     buf_copyback_layout = _fixed_tiled(target_layout, required_stl)
     _, buf_copyback = _create_restickify_node(
-        RestickifyArgInfo(
-            arg_name=buf_tmp_name,
-            dep_index=None,
-            occurrence=0,
-            target_layout=buf_copyback_layout,
+        RestickifyDirective(
+            buf_tmp.get_name(),
+            buf_tmp_name,
+            0,
+            buf_copyback_layout,
+            source=NONSTICK_DIM_ORDER,
         ),
         buf_tmp,  # use buf_tmp as metadata source, not mutation_op
     )

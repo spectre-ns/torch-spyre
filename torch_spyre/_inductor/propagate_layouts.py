@@ -68,6 +68,7 @@ from .dtype_ops import (
     DtypeOpTable,
 )
 from .errors import Unsupported
+from .stick_directives import PostMutationRestickify, record_post_mutation
 from .sharded_hbm import (
     check_sharded_input,
     graph_placements,
@@ -4621,7 +4622,9 @@ def propagate_spyre_tensor_layouts(
                         _align_single_source_producer(
                             target_buf, alt_stl, mutation_consumer_counts
                         )
-                    op._restickify_plan = (target_name, target_stl, alt_stl)
+                    record_post_mutation(
+                        op, PostMutationRestickify(target_name, target_stl, alt_stl)
+                    )
                     target_stl = alt_stl
 
                 # When the scatter source carries QFP8WT EA (i.e. the value

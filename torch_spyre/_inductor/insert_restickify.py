@@ -15,7 +15,6 @@
 import dataclasses
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
 from typing import cast
 
 import sympy
@@ -29,11 +28,14 @@ from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
 from .stick_directives import (
+    POST_MUTATION,
+    POST_MUTATION_ATTR,
     RestickifyDirective,
     mark_restickify,
     record_layout,
     record_restickify,
     restickify_directives,
+    take_post_mutation,
 )
 from .loop_node import OpsView, all_ops, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
@@ -82,7 +84,8 @@ logger = get_inductor_logger("insert_restickify")
 #   op.restick_cost_fn        set by propagate_layouts; consumed+deleted by finalize_layouts
 #   (loop facts)              owned by the LoopNodes once built; insert_restickify_on_node_inputs
 #                             places the copy in the consumer's loops (pass_utils)
-#   op._restickify_plan       set by propagate_layouts; consumed+deleted by insert_post_mutation_restickify
+#   op._post_mutation_restickify  set by propagate_layouts; consumed+deleted by
+#                             insert_post_mutation_restickify (stick_directives)
 #   op._tiled_reduction_accum_name  set by coarse_tile; read by finalize_layouts
 #   op._input_layout_overrides      set by insert_post_mutation_restickify; read by codegen
 #   op._emit_set_layout             set by insert_post_mutation_restickify; read by codegen
@@ -90,26 +93,18 @@ logger = get_inductor_logger("insert_restickify")
 #   tensor_box.layouts        set by stickify (graph inputs); consumed+deleted by finalize_layouts
 #   op._layout_directive      set by finalize_layouts (the beam's layout); read by the
 #                             optimization graph builder (stick_directives)
-#   op._restickify_directive  set on each restickify op finalize_layouts planned; read
-#                             by the optimization graph builder (stick_directives)
-
-
-@dataclass
-class RestickifyArgInfo:
-    arg_name: str
-    dep_index: sympy.Expr | None
-    occurrence: int
-    target_layout: FixedTiledLayout
-    # The beam decision this restickify serves; None for one a later pass plans.
-    directive: RestickifyDirective | None = None
+#   op._restickify_directive  set on every restickify op a pass inserts; read by the
+#                             optimization graph builder (stick_directives)
+#   graph._restickify_directives  every restickify finalize_layouts planned; consumed
+#                             by insert_restickify, read by the builder
 
 
 def _restickify_dep_index(
-    memory_deps: list[MemoryDep], restick_arg_info: RestickifyArgInfo
+    memory_deps: list[MemoryDep], directive: RestickifyDirective
 ) -> int | None:
-    """Resolve a restickify plan entry to its exact read-metadata slot."""
-    old_name = restick_arg_info.arg_name
-    if restick_arg_info.dep_index is None:
+    """Resolve a restickify directive to its exact read-metadata slot."""
+    old_name = directive.arg
+    if directive.dep_index is None:
         matches = [i for i, dep in enumerate(memory_deps) if dep.name == old_name]
         if len(matches) > 1:
             raise AssertionError(
@@ -117,7 +112,7 @@ def _restickify_dep_index(
             )
         return matches[0] if matches else None
 
-    expected_index = sympy.sympify(restick_arg_info.dep_index)
+    expected_index = sympy.sympify(directive.dep_index)
     matches = [
         i
         for i, dep in enumerate(memory_deps)
@@ -233,7 +228,6 @@ def _record_restickify(
     dep_index: sympy.Expr,
     occurrence: int,
     target_layout: FixedTiledLayout,
-    restickify_plan: dict[str, list[RestickifyArgInfo]],
 ) -> None:
     """Record that op's input dep_name must be restickified to target_layout.
 
@@ -242,27 +236,19 @@ def _record_restickify(
     InputEdgeSwapHandler matches loads by (name, index) identity and uses
     occurrence as a tiebreaker for same-index loads.
 
-    restickify_plan is the deferred execution queue: entries are recorded here during
-    finalize_layouts and executed later by insert_restickify. Each entry is also a
-    beam decision, recorded as a RestickifyDirective.
+    The directive recorded with the graph is the deferred execution queue: it is
+    recorded here during finalize_layouts and executed later by insert_restickify.
     """
-    directive = record_restickify(
+    record_restickify(
         V.graph,
-        RestickifyDirective(op.get_name(), dep_name, occurrence, target_layout),
-    )
-    restickify_plan[op.get_name()].append(
-        RestickifyArgInfo(
-            arg_name=dep_name,
-            dep_index=dep_index,
-            occurrence=occurrence,
-            target_layout=target_layout,
-            directive=directive,
-        )
+        RestickifyDirective(
+            op.get_name(), dep_name, occurrence, target_layout, dep_index
+        ),
     )
 
 
 def _create_restickify_node(
-    restick_arg_info: RestickifyArgInfo, op: ComputedBuffer
+    directive: RestickifyDirective, op: ComputedBuffer
 ) -> tuple[str, ComputedBuffer]:
     """
     Lower a restickify FX node for the given incompatible input arg.
@@ -280,7 +266,7 @@ def _create_restickify_node(
         lower_restickify,
     )  # deferred: lowering.py imports insert_restickify at module level
 
-    arg_name = restick_arg_info.arg_name
+    arg_name = directive.arg
 
     graph_lowering = V.graph
     fx_graph = graph_lowering.graph
@@ -337,8 +323,10 @@ def _create_restickify_node(
     # set it to the synthetic FX node so code that expects non-empty origins doesn't crash.
     restick_buff.origins = OrderedSet([restick_fx_node])
     graph_lowering.env[restick_fx_node] = restick_tb
-    restick_buff.layout = restick_arg_info.target_layout
-    mark_restickify(restick_buff, restick_arg_info.directive)
+    # Marks the node as one a pass inserted, which the plan check tells apart from a
+    # restickify the user wrote.
+    restick_buff.layout = directive.target
+    mark_restickify(restick_buff, directive)
     return arg_name, restick_buff
 
 
@@ -403,7 +391,7 @@ def make_per_edge_inner_fn(orig_fn, swaps, name_map, canonical_args, moved_terms
     return inner
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _PerTripSlice:
     """The slice of a loop-invariant source one trip of a consumer's loops reads."""
 
@@ -502,7 +490,7 @@ def _per_trip_slice(
 
 
 def _create_per_trip_restickify_node(
-    restick_arg_info: RestickifyArgInfo, op: ComputedBuffer, piece: _PerTripSlice
+    directive: RestickifyDirective, op: ComputedBuffer, piece: _PerTripSlice
 ) -> ComputedBuffer:
     """A restickify of the origin box ``piece.size`` of the source, in the target
     layout shrunk to that box; the caller adds the per-trip advance to its read.
@@ -510,10 +498,10 @@ def _create_per_trip_restickify_node(
     graph_lowering = V.graph
     fx_graph = graph_lowering.graph
     patch_env(graph_lowering)
-    source_name = restick_arg_info.arg_name
+    source_name = directive.arg
     source = graph_lowering.get_buffer(source_name)
     indexer = source.get_layout().make_indexer()
-    target = restick_arg_info.target_layout
+    target = directive.target
     first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
     with fx_graph.inserting_before(first_compute_node):
         fx_node = fx_graph.create_node(
@@ -547,13 +535,13 @@ def _create_per_trip_restickify_node(
         ),
     )
     # The beam decision this per-trip copy serves, as for a whole-buffer one.
-    mark_restickify(copy, restick_arg_info.directive)
+    mark_restickify(copy, directive)
     return copy
 
 
 def insert_restickify_on_node_inputs(
     op: ComputedBuffer,
-    resticks_needed: list[RestickifyArgInfo],
+    resticks_needed: list[RestickifyDirective],
     operations: list[Operation] | OpsView,
 ) -> None:
     """Insert restickify nodes before op for each incompatible input, and patch
@@ -564,29 +552,27 @@ def insert_restickify_on_node_inputs(
     edge_swaps: list[tuple] = []
     name_map: dict[str, str] = {}
     moved_terms: dict[str, sympy.Expr] = {}
-    for restick_arg_info in resticks_needed:
+    for directive in resticks_needed:
         read = None
         if enclosing_loops(op):
             deps = [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
-            dep_idx = _restickify_dep_index(deps, restick_arg_info)
+            dep_idx = _restickify_dep_index(deps, directive)
             read = deps[dep_idx] if dep_idx is not None else None
-        piece = _per_trip_slice(
-            op, read, restick_arg_info.arg_name, restick_arg_info.target_layout
-        )
+        piece = _per_trip_slice(op, read, directive.arg, directive.target)
         if piece is None:
-            old_name, restick_buff = _create_restickify_node(restick_arg_info, op)
+            old_name, restick_buff = _create_restickify_node(directive, op)
         else:
-            old_name = restick_arg_info.arg_name
-            restick_buff = _create_per_trip_restickify_node(restick_arg_info, op, piece)
+            old_name = directive.arg
+            restick_buff = _create_per_trip_restickify_node(directive, op, piece)
         old_name_buf = V.graph.try_get_buffer(old_name)
         source_record = getattr(old_name_buf, "_read_copy_elision_record", None)
         new_name = restick_buff.get_name()
-        if restick_arg_info.dep_index is not None:
+        if directive.dep_index is not None:
             edge_swaps.append(
                 (
                     old_name,
-                    restick_arg_info.dep_index,
-                    restick_arg_info.occurrence,
+                    directive.dep_index,
+                    directive.occurrence,
                     new_name,
                 )
             )
@@ -682,15 +668,15 @@ def insert_restickify_on_node_inputs(
 
 
 def insert_restickify(graph: GraphLowering) -> None:
-    """Insert restickify operations before all nodes in restickify_plan.
+    """Insert the restickify operations finalize_layouts planned.
 
-    Consumes graph.restickify_plan (built by finalize_layouts) and splices the
+    Reads the restickify directives it recorded with the graph and splices the
     necessary ComputedBuffer nodes into the operations list in-place.
     No scheduler state is touched.
     """
-    if not hasattr(graph, "restickify_plan"):
-        return
-    restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
+    restickify_plan: defaultdict[str, list[RestickifyDirective]] = defaultdict(list)
+    for directive in restickify_directives(graph):
+        restickify_plan[directive.consumer].append(directive)
     operations = flat_view(graph.operations)
 
     for op in list(
@@ -704,7 +690,7 @@ def insert_restickify(graph: GraphLowering) -> None:
 
 def finalize_layouts(graph: GraphLowering) -> None:
     """Convert committed STLs (set by the optimizer) to FixedTiledLayouts and build
-    graph.restickify_plan for insert_restickify.
+    the restickify directives insert_restickify reads.
 
     Two steps:
     - Commit: wrap each op's committed_stl in a FixedTiledLayout and assign it to
@@ -731,7 +717,6 @@ def finalize_layouts(graph: GraphLowering) -> None:
             record_layout(input_buf, input_buf.layout)
             del tensor_box.layouts
 
-    plan: defaultdict[str, list[RestickifyArgInfo]] = defaultdict(list)
     restickify_directives(V.graph).clear()
 
     for op in operations:
@@ -879,11 +864,13 @@ def finalize_layouts(graph: GraphLowering) -> None:
                 f"{list(in_stl.stride_map)} -> {list(target_stl.stride_map)}"
             )
             _record_restickify(
-                op, edge.dep.name, edge.dep.index, occurrence, restick_target, plan
+                op, edge.dep.name, edge.dep.index, occurrence, restick_target
             )
 
-    V.graph.restickify_plan = plan
     if logger.isEnabledFor(logging.DEBUG):
+        plan: defaultdict[str, list[RestickifyDirective]] = defaultdict(list)
+        for directive in restickify_directives(graph):
+            plan[directive.consumer].append(directive)
         if plan:
             lines = ["restickify plan:"]
             for op_name, resticks in plan.items():
@@ -897,8 +884,8 @@ def finalize_layouts(graph: GraphLowering) -> None:
                 else:
                     op_kind = type(consumer).__name__
                 for r in resticks:
-                    tgt = r.target_layout
-                    arg_name = r.arg_name
+                    tgt = r.target
+                    arg_name = r.arg
                     arg_buf = graph.get_buffer(arg_name)
                     if (
                         isinstance(arg_buf, TensorBox)
@@ -997,7 +984,8 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
     cannot express the required stick offset.
 
     In that case, propagate_layouts picks an alternate layout and stores
-    op._restickify_plan = (target_name, orig_stl, alt_stl). What this pass then
+    a ``PostMutationRestickify`` record on the mutation op (target name, original
+    and alternate layouts). What this pass then
     does depends on the target kind:
 
     An **internal buffer** is compiler-allocated, so it is already allocated in
@@ -1032,13 +1020,18 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
     operations = flat_view(graph.operations)
-    tagged_ops = [op for op in operations if hasattr(op, "_restickify_plan")]
+    tagged_ops = [op for op in operations if hasattr(op, POST_MUTATION_ATTR)]
     if not tagged_ops:
         return
 
     for mutation_op in tagged_ops:
-        target_name, orig_stl, alt_stl = mutation_op._restickify_plan
-        del mutation_op._restickify_plan
+        record = take_post_mutation(mutation_op)
+        assert record is not None
+        target_name, orig_stl, alt_stl = (
+            record.target,
+            record.original,
+            record.alternate,
+        )
         assert isinstance(mutation_op, ComputedBuffer)
 
         graph_input = graph.graph_inputs.get(target_name)
@@ -1057,11 +1050,12 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
         # This op must read arg0_1 as orig_stl, so record that override on buf_tmp.
         orig_stl_layout = _fixed_tiled(base_layout, orig_stl)
         _, buf_tmp = _create_restickify_node(
-            RestickifyArgInfo(
-                arg_name=target_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=buf_tmp_layout,
+            RestickifyDirective(
+                mutation_op.get_name(),
+                target_name,
+                0,
+                buf_tmp_layout,
+                source=POST_MUTATION,
             ),
             mutation_op,
         )
@@ -1097,11 +1091,12 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
         # in the later codegen pass. MutationLayoutSHOULDREMOVE(arg0_1) makes this write
         # back to arg0_1's original storage and keeps the copy-back path live.
         _, buf_copyback = _create_restickify_node(
-            RestickifyArgInfo(
-                arg_name=buf_tmp_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=buf_copyback_layout,
+            RestickifyDirective(
+                mutation_op.get_name(),
+                buf_tmp_name,
+                0,
+                buf_copyback_layout,
+                source=POST_MUTATION,
             ),
             mutation_op,
         )
@@ -1132,14 +1127,13 @@ def validate_no_restickify_on_mutation_targets(graph: GraphLowering) -> None:
     Restickifying that buffer would redirect the write to a temporary, silently breaking
     the in-place semantics.
 
-    Must run after insert_restickify (so restickify_plan is populated) and before
-    the scheduler (which resolves MutationLayoutSHOULDREMOVE to a concrete buffer
+    Reads the restickify directives finalize_layouts recorded, so it must run after
+    it, and before the scheduler (which resolves MutationLayoutSHOULDREMOVE to a concrete buffer
     address, after which mutation target identity is no longer recoverable).
     """
-    assert hasattr(graph, "restickify_plan"), (
-        "validate_no_restickify_on_mutation_targets must run after insert_restickify"
-    )
-    restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
+    restickified: defaultdict[str, set[str]] = defaultdict(set)
+    for directive in restickify_directives(graph):
+        restickified[directive.consumer].add(directive.arg)
     for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
@@ -1152,9 +1146,8 @@ def validate_no_restickify_on_mutation_targets(graph: GraphLowering) -> None:
         if not hasattr(target, "get_name"):
             continue
         target_name = target.get_name()
-        for entry in restickify_plan.get(op.get_name(), []):
-            if entry.arg_name == target_name:
-                raise AssertionError(
-                    f"restickify inserted on mutation target buffer {target_name!r} "
-                    f"as input to its own mutation op {op.get_name()!r}"
-                )
+        if target_name in restickified[op.get_name()]:
+            raise AssertionError(
+                f"restickify inserted on mutation target buffer {target_name!r} "
+                f"as input to its own mutation op {op.get_name()!r}"
+            )

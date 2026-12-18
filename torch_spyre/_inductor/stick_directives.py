@@ -25,17 +25,25 @@ internal, and ``source`` names the pass that decided.
 import dataclasses
 from typing import Optional
 
+import sympy
+
+from torch_spyre._C import SpyreTensorLayout
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import Buffer, Operation
 
 from .ir import FixedTiledLayout
 
 BEAM_SEARCH = "beam search"
+LAYOUT_PROPAGATION = "layout propagation"
+POST_MUTATION = "post-mutation restickify"
+NONSTICK_DIM_ORDER = "nonstick dim order"
+INDIRECT_ACCESS = "indirect access layout"
 
 # The attributes the records live under, on the op (or graph input buffer) that
 # writes the buffer and on the restickify op that serves the edge.
 LAYOUT_DIRECTIVE_ATTR = "_layout_directive"
 RESTICKIFY_DIRECTIVE_ATTR = "_restickify_directive"
+POST_MUTATION_ATTR = "_post_mutation_restickify"
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -53,15 +61,31 @@ class LayoutDirective:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class RestickifyDirective:
-    """A restickify the beam's layouts need: ``consumer`` reads ``arg`` in
-    ``target`` instead of the layout ``arg`` has. ``occurrence`` tells apart reads
-    of ``arg`` at the same index."""
+    """A restickify: ``consumer`` reads ``arg`` in ``target`` instead of the layout
+    ``arg`` has. ``occurrence`` tells apart reads of ``arg`` at the same index, and
+    ``dep_index`` is the read's index expression that names the load to redirect
+    (``None`` redirects every load of ``arg``). ``source`` names the pass that
+    decided it: the beam search for the restickifies its layouts need, another pass
+    for one it inserts for its own reasons."""
 
     consumer: str
     arg: str
     occurrence: int
     target: FixedTiledLayout
+    dep_index: Optional[sympy.Expr] = None
     source: str = BEAM_SEARCH
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class PostMutationRestickify:
+    """A slice mutation of ``target`` that its layout cannot express, moved onto
+    the alternate layout ``alternate`` by ``insert_post_mutation_restickify``.
+    ``original`` is the layout ``target`` had."""
+
+    target: str
+    original: SpyreTensorLayout
+    alternate: SpyreTensorLayout
+    source: str = LAYOUT_PROPAGATION
 
 
 def record_layout(buffer: Operation | Buffer, layout: FixedTiledLayout) -> None:
@@ -82,6 +106,19 @@ def mark_restickify(op: Operation, directive: Optional[RestickifyDirective]) -> 
     """Mark ``op`` as the restickify that serves ``directive``."""
     if directive is not None:
         setattr(op, RESTICKIFY_DIRECTIVE_ATTR, directive)
+
+
+def record_post_mutation(op: Operation, record: PostMutationRestickify) -> None:
+    """Record on the mutation ``op`` the move onto an alternate layout."""
+    setattr(op, POST_MUTATION_ATTR, record)
+
+
+def take_post_mutation(op: Operation) -> Optional[PostMutationRestickify]:
+    """The record ``record_post_mutation`` left on ``op``, removed from it."""
+    value = getattr(op, POST_MUTATION_ATTR, None)
+    if hasattr(op, POST_MUTATION_ATTR):
+        delattr(op, POST_MUTATION_ATTR)
+    return value if isinstance(value, PostMutationRestickify) else None
 
 
 def layout_directive(buffer: object) -> Optional[LayoutDirective]:

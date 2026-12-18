@@ -36,6 +36,7 @@ from torch.spyre import SpyreTensorLayout
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import flat_view
+from torch_spyre._inductor.stick_directives import restickify_directives
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -59,9 +60,7 @@ def _seed_rng():
 def _compute_cost(restickify_plan):
     assert restickify_plan is not None, "restickify_plan should not be None"
     return sum(
-        math.prod(int(s) for s in entry.target_layout.size)
-        for entries in restickify_plan.values()
-        for entry in entries
+        math.prod(int(s) for s in entry.target.size) for entry in restickify_plan
     )
 
 
@@ -73,12 +72,12 @@ def _compile_and_run_plan_capture(fn, *args):
 
     def capturing_finalize_layouts(graph):
         finalize_layouts(graph)
-        captured["plan"] = dict(V.graph.restickify_plan)
+        captured["plan"] = list(restickify_directives(V.graph))
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
         spyre_result = _compile_and_run(fn, args, DEVICE)
 
-    return spyre_result, captured.get("plan", {})
+    return spyre_result, captured.get("plan", [])
 
 
 def _compile_and_run_nonstick_capture(fn, *args):
@@ -89,13 +88,13 @@ def _compile_and_run_nonstick_capture(fn, *args):
 
     def capturing_finalize_layouts(graph):
         finalize_layouts(graph)
-        captured["plan"] = dict(V.graph.restickify_plan)
+        captured["plan"] = list(restickify_directives(V.graph))
         captured["nonstick_log"] = dict(getattr(V.graph, "nonstick_reorder_log", {}))
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
         spyre_result = _compile_and_run(fn, args, DEVICE)
 
-    return spyre_result, captured.get("plan", {}), captured.get("nonstick_log", {})
+    return spyre_result, captured.get("plan", []), captured.get("nonstick_log", {})
 
 
 def _strict_size1_input_arm(fn, x, expected_arm):
@@ -1408,7 +1407,7 @@ def test_full_with_layout_dynamic_size():
     [
         # The tensor's own float dtype is not kept: torch.full uses the default.
         (lambda x: x.sum().half(), {}),
-        (lambda x: (x.sum() > 0), {}),
+        (lambda x: x.sum() > 0, {}),
         (lambda x: x.sum().to(torch.int32), {}),
         (lambda x: x.sum().to(torch.int32), {"dtype": None}),
     ],
@@ -3143,9 +3142,9 @@ def test_broadcast_new_stick_plan():
 
     spyre, plan = _compile_and_run_plan_capture(fn, x)
     assert torch.equal(spyre.cpu(), fn(x))
-    entries = [e for es in plan.values() for e in es]
+    entries = list(plan)
     assert len(entries) == 1, f"expected one restickify, got {plan}"
-    dl = entries[0].target_layout.device_layout
+    dl = entries[0].target.device_layout
     sm_last = int(list(dl.stride_map)[-1])
     assert sm_last == 0, (
         f"expected a size-1 target stick, got stride_map={list(dl.stride_map)} "
@@ -4297,17 +4296,17 @@ def test_several_dims_pointwise_matches_cpu(
     result, plan = _compile_and_run_plan_capture(fn, x_dev, y_dev)
     compare_with_cpu(fn, x, y, target=result, run_eager=False)
 
-    entries = [entry for entries in plan.values() for entry in entries]
+    entries = list(plan)
     for entry in entries:
         # Every shape here is whole sticks, so a restickify target needs no
         # padding: more device slots than elements means a layout like the old one.
         # A sliced read keeps x's full size, so compare against that.
-        numel = math.prod(int(s) for s in entry.target_layout.size)
-        slots = math.prod(entry.target_layout.device_layout.device_size)
+        numel = math.prod(int(s) for s in entry.target.size)
+        slots = math.prod(entry.target.device_layout.device_size)
         assert slots == numel, f"oversized restickify target: {entry}"
     x_name = "arg0_1"
-    assert any(entry.arg_name == x_name for entry in entries) == x_restickified, (
-        f"restickify plan: {[(e.arg_name, e.target_layout.device_layout) for e in entries]}"
+    assert any(entry.arg == x_name for entry in entries) == x_restickified, (
+        f"restickify plan: {[(e.arg, e.target.device_layout) for e in entries]}"
     )
 
 
