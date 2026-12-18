@@ -20,7 +20,7 @@ import dataclasses
 import os
 import subprocess
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import sympy
@@ -88,6 +88,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScatterNode,
     TopKNode,
     WindowedReductionNode,
+    _padded_pool,
     layout_facts,
     restrictions,
 )
@@ -365,6 +366,94 @@ def test_a_topk_is_its_own_class_with_the_search_axis_a_reduction(ir, factory):
     assert Restriction.TOPK_SPLITS not in restrictions(
         factory.make(make_reduction_op(ir))
     )
+
+
+@pytest.mark.parametrize(
+    "params_key, strides, expected",
+    [
+        ("conv_params", {"stride_h": 2, "stride_w": 1}, ["d2", "d3"]),
+        ("conv_params", {"stride_i": 1, "stride_j": 2}, ["d2", "d3"]),
+        ("conv_params", {"stride_h": 1, "stride_w": 1}, []),
+        ("pool_params", {"stride_h": 2, "stride_w": 2}, ["d3"]),
+    ],
+)
+def test_a_strided_window_names_the_output_spatial_vars_it_forbids_splitting(
+    ir, factory, params_key, strides, expected
+):
+    _, load = ir.input_buffer("a", [2, 3, 8, 16])
+    op = ir.reduction(
+        "windowed",
+        [2, 3, 8, 16],
+        [3, 3],
+        lambda i, r: load([i[0], i[1], i[2], i[3]]),
+    )
+    # Reduction is frozen, and its constructor does not know the window ops.
+    reduction_type = "conv2d" if params_key == "conv_params" else AVGPOOL2D_OP
+    object.__setattr__(op.data, "reduction_type", reduction_type)
+    object.__setattr__(op.data, "op_info", {params_key: strides})
+    node = factory.make(op)
+    assert isinstance(node, WindowedReductionNode)
+    assert [symbol.name for symbol in node.strided_spatial_syms] == expected
+
+
+def _pool_op(ir, pool_params, shape=(2, 3, 8, 16)):
+    _, load = ir.input_buffer("a", list(shape))
+    op = ir.reduction(
+        "pool",
+        list(shape),
+        [3, 3],
+        lambda i, r: load([i[0], i[1], i[2], i[3]]),
+    )
+    object.__setattr__(op.data, "reduction_type", AVGPOOL2D_OP)
+    object.__setattr__(op.data, "op_info", {"pool_params": pool_params})
+    return op
+
+
+@pytest.mark.parametrize(
+    "pads, expected",
+    [
+        ((1, 0), [("d2", 8, 1)]),
+        ((0, 2), [("d3", 16, 2)]),
+        ((1, 1), [("d2", 8, 1), ("d3", 16, 1)]),
+    ],
+)
+def test_a_padded_pool_names_its_padded_output_spatial_vars(
+    ir, factory, pads, expected
+):
+    node = factory.make(_pool_op(ir, {"pad_h": pads[0], "pad_w": pads[1]}))
+    assert isinstance(node, WindowedReductionNode)
+    assert node.padded_pool.unidentified is None
+    assert node.padded_pool.pads == pads
+    assert [(v.name, n, p) for v, n, p in node.padded_pool.padded] == expected
+
+
+def test_an_unpadded_pool_has_no_padded_pool(ir, factory):
+    node = factory.make(_pool_op(ir, {"pad_h": 0, "pad_w": 0}))
+    assert node.padded_pool is None
+    node = factory.make(_pool_op(ir, {"stride_h": 2}))
+    assert node.padded_pool is None
+
+
+def test_a_padded_pool_with_an_unreadable_write_is_flagged_not_raised(ir):
+    op = _pool_op(ir, {"pad_h": 1, "pad_w": 1})
+    reads_writes = MagicMock()
+    reads_writes.writes = [MagicMock()]
+    with patch(
+        "torch_spyre._inductor.optimizer.nodes.op_read_writes",
+        return_value=reads_writes,
+    ):
+        pool = _padded_pool(op)
+    assert "expected one MemoryDep write" in pool.unidentified
+
+
+def test_a_padded_pool_with_a_symbolic_output_size_is_flagged(ir):
+    op = _pool_op(ir, {"pad_h": 1, "pad_w": 1})
+    with patch(
+        "torch_spyre._inductor.optimizer.nodes.concretize_expr",
+        side_effect=TypeError("dynamic"),
+    ):
+        pool = _padded_pool(op)
+    assert "symbolic output size" in pool.unidentified
 
 
 def test_reduction_node_flags_its_reduction_axis(ir, factory):

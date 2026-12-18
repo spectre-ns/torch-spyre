@@ -12357,7 +12357,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (1, 0),
                 ),
                 # Multi-core padded: the padded spatial dims stay whole
-                # (padded_pool_spatial_blocked_vars), leaving the batch (4) and
+                # (the PADDED_POOL_SPATIAL rule), leaving the batch (4) and
                 # channels (128 = 2 sticks) for work division to split.
                 "max_k3s1p1_4x128x16x16": (
                     "max",

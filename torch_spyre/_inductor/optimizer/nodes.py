@@ -536,14 +536,119 @@ class TopKNode(ReductionNode):
         return is_topk(op)
 
 
+def _strided_spatial_syms(op: ComputedBuffer) -> tuple[sympy.Symbol, ...]:
+    """The output spatial vars a strided pool or convolution writes: the last two of
+    a convolution, the last one of a pool. Splitting them produces incorrect
+    per-core DSM addressing."""
+    op_info = getattr(op.data, "op_info", None)
+    if not isinstance(op_info, dict):
+        return ()
+    # Convs record their geometry under conv_params, pools under pool_params; the
+    # same reasoning applies to both.
+    conv_params = op_info.get("conv_params")
+    is_conv_op = isinstance(conv_params, dict)
+    window_params = conv_params if is_conv_op else op_info.get("pool_params")
+    if not isinstance(window_params, dict):
+        return ()
+    # Depthwise conv2d (#3510) records stride as stride_i/stride_j; forward
+    # conv2d (#3284) and the pools record it as stride_h/stride_w. Accept either
+    # spelling so the strided-spatial-split block covers every windowed path.
+    stride_i = window_params.get("stride_i", window_params.get("stride_h", 1))
+    stride_j = window_params.get("stride_j", window_params.get("stride_w", 1))
+    if (stride_i or 1) <= 1 and (stride_j or 1) <= 1:
+        return ()
+    ranges = list(next(iter(op_read_writes(op).writes)).ranges)
+    # A strided pool only needs the INNERMOST spatial dim blocked.
+    return tuple(
+        sym
+        for sym in (ranges[-2:] if is_conv_op else ranges[-1:])
+        if isinstance(sym, sympy.Symbol)
+    )
+
+
+@dataclass(frozen=True)
+class PaddedPool:
+    """What the padded-pool rule reads from a pool with non-zero padding.
+
+    ``padded`` lists each padded output spatial var with its extent and pad. When the
+    vars cannot be identified, ``unidentified`` says why and the rule rejects the op:
+    it is read here but raised there, so building a node never fails.
+    """
+
+    pads: tuple[int, int]
+    padded: tuple[tuple[sympy.Symbol, int, int], ...] = ()
+    unidentified: str | None = None
+
+
+def _padded_pool(op: ComputedBuffer) -> PaddedPool | None:
+    """The padded output spatial vars of a pool with non-zero padding, else None."""
+    assert isinstance(op.data, Reduction)
+    if op.data.reduction_type not in POOL_OPS:
+        return None
+    op_info = getattr(op.data, "op_info", None)
+    pool_params = op_info.get("pool_params") if isinstance(op_info, dict) else None
+    if not isinstance(pool_params, dict):
+        return None
+    pads = (int(pool_params.get("pad_h", 0)), int(pool_params.get("pad_w", 0)))
+    if not any(pad > 0 for pad in pads):
+        return None
+
+    # The write's index vars follow the output dims [N, C, H_out, W_out] with
+    # size-1 dims squeezed out, so pair the surviving dims with the vars in
+    # order to find H_out/W_out without guessing from sizes.
+    writes = list(op_read_writes(op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        return PaddedPool(
+            pads, unidentified=f"expected one MemoryDep write, got {writes}"
+        )
+    try:
+        out_sizes = [int(concretize_expr(s)) for s in op.data.get_size()]
+    except (TypeError, ValueError) as e:
+        return PaddedPool(pads, unidentified=f"symbolic output size: {e}")
+    surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
+    write_vars = list(writes[0].ranges)
+    if len(surviving) != len(write_vars):
+        return PaddedPool(
+            pads,
+            unidentified=(
+                f"{len(write_vars)} write vars for {len(surviving)} non-unit output "
+                f"dims of {out_sizes}"
+            ),
+        )
+    pos_to_var = dict(zip(surviving, write_vars))
+    padded: list[tuple[sympy.Symbol, int, int]] = []
+    for pos, pad in zip((2, 3), pads):
+        # A size-1 padded output dim has no var and nothing to split.
+        if pad <= 0 or pos not in pos_to_var:
+            continue
+        var = pos_to_var[pos]
+        if not isinstance(var, sympy.Symbol):
+            return PaddedPool(
+                pads,
+                unidentified=f"write var {var!r} of output dim {pos} is not a Symbol",
+            )
+        padded.append((var, out_sizes[pos], pad))
+    return PaddedPool(pads, tuple(padded))
+
+
 @dataclass(eq=False, kw_only=True)
 class WindowedReductionNode(ReductionNode):
     """A pool or a convolution: its kernel window stays on one core. ``kernel_dims``
-    counts the kernel dims wider than 1 of a forward convolution."""
+    counts the kernel dims wider than 1 of a forward convolution, and
+    ``strided_spatial_syms`` are the output spatial vars of a strided window: the
+    last two of a convolution, the last one of a pool, none when unstrided.
+    ``padded_pool`` is set for a pool with non-zero padding."""
 
-    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.WINDOW_UNSPLIT
+    RESTRICTIONS = (
+        ReductionNode.RESTRICTIONS
+        | Restriction.WINDOW_UNSPLIT
+        | Restriction.STRIDED_SPATIAL_UNSPLIT
+        | Restriction.PADDED_POOL_SPATIAL
+    )
     reduction_type: str
     kernel_dims: int = 0
+    strided_spatial_syms: tuple[sympy.Symbol, ...] = ()
+    padded_pool: PaddedPool | None = None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -571,6 +676,8 @@ class WindowedReductionNode(ReductionNode):
             **super().operands_from_ir(op, axes),
             "reduction_type": op.data.reduction_type,
             "kernel_dims": kernel_dims,
+            "strided_spatial_syms": _strided_spatial_syms(op),
+            "padded_pool": _padded_pool(op),
         }
 
 
