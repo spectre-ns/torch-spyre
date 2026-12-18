@@ -8843,7 +8843,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             division_inputs as division_inputs_module,
         )
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivisionAndTiling,
             _check_in_place_relationships,
@@ -8885,7 +8885,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             OrToolsFamily,
         )
 
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
         drain_plans = {"carry": SimpleNamespace(storage_name="carry", collective=None)}
         allocator._validated_drain_plans = drain_plans
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
@@ -8974,7 +8974,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer import (
             division_inputs as division_inputs_module,
         )
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.optimizer.ortools_family import (
             OrToolsFamily,
         )
@@ -8983,7 +8983,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),

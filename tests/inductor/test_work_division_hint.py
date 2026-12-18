@@ -1004,7 +1004,9 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
 
 
 def test_joint_allocation_does_not_consume_fixed_plan_handoff():
-    allocator = allocator_module.CoOptimizingAllocator(FirstFitLayoutSolver, 256)
+    allocator = allocator_module.ScratchpadAllocator(
+        FirstFitLayoutSolver, 256, joint=True
+    )
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())

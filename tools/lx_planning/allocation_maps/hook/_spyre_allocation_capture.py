@@ -52,8 +52,8 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve
-_ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
+_ORIGINAL_POST_SOLVE = allocator_module.ScratchpadAllocator._post_solve
+_ORIGINAL_SOLVE = allocator_module.ScratchpadAllocator._solve
 _ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
@@ -76,6 +76,8 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     # Forward every other argument unchanged: the allocator's _solve signature
     # gains keyword-only inputs over time, and this wrapper must not pin it.
     allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
+    if not self.joint:
+        return allocation
     family = getattr(solver, "family", None)
     self._capture_slot_spans = (
         getattr(family, "_capture_slot_spans", {} if not allocation else None)
@@ -86,7 +88,7 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
 
 
 OrToolsFamily._extract = _capture_extract
-allocator_module.CoOptimizingAllocator._solve = _capture_solve
+allocator_module.ScratchpadAllocator._solve = _capture_solve
 
 
 def _node_record(node: torch.fx.Node) -> dict:
@@ -536,6 +538,8 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
 
 
 def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
+    if not self.joint:
+        return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
     try:
         _capture_pre_commit(self, graph, allocation, accepted_lx_relayouts)
     except Exception:  # noqa: BLE001 - log capture errors; never break compilation
@@ -554,4 +558,4 @@ def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
     return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
 
 
-allocator_module.CoOptimizingAllocator._post_solve = _capture_post_solve
+allocator_module.ScratchpadAllocator._post_solve = _capture_post_solve

@@ -315,16 +315,14 @@ class ScratchpadAllocator:
     Class for allocating on scratchpad
     """
 
-    _decides_lx_relayouts: bool = False
-    # Whether every op's work division is committed before the solve.
-    _division_is_fixed: bool = True
-
     def __init__(
         self,
         layout_planning: Any,
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
+        *,
+        joint: bool = False,
     ):
         """Configure the allocator with a solver class and graph passes.
 
@@ -340,6 +338,13 @@ class ScratchpadAllocator:
                 Defaults to no passes.
             post_optimization_passes: Graph passes applied after layout planning.
                 Defaults to no passes.
+            joint: Whether the solve chooses each op's core division with its LX
+                placement (a core-division-capable solver: ``OrToolsFamily`` or
+                ``SAFamily``). Otherwise the committed divisions stand and the
+                solver places buffers only, whichever solver it is. The
+                ortools-missing fallback to first-fit placement lives in
+                :func:`select_allocator`, which never builds a joint allocator
+                without a core-division-capable solver.
         """
         if pre_optimization_passes is None:
             pre_optimization_passes = []
@@ -362,6 +367,21 @@ class ScratchpadAllocator:
         # The graph and card of the plan being made, set by plan_allocation.
         self._optimization_graph: SpyreOptimizationGraph | None = None
         self._hardware: Hardware | None = None
+        self.joint = joint
+        # Whether every op's work division is committed before the solve.
+        self._division_is_fixed = not joint
+        self._decides_lx_relayouts = False
+        self._tilings_from_menu = False
+        # The loop carries the last buffer build tied to their writers.
+        self._carry_ownership = CarryOwnership()
+        if joint:
+            self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
+            self._tilings_from_menu = layout_planning.tilings_from_menu()
+            if config.lx_planner_relayout and not self._decides_lx_relayouts:
+                logger.debug(
+                    "%s does not decide LX relayouts; continuing without relayout",
+                    layout_planning.__name__,
+                )
 
     def _build_solver(
         self, buffers: Sequence[Any]
@@ -529,9 +549,18 @@ class ScratchpadAllocator:
             report_unmatched_ops(builder.unmatched)
 
     def _division_menus(self) -> DivisionMenus | None:
-        """How the divisions the solve chooses from are read, or ``None`` where the
-        solve chooses none. Base: the committed divisions stand."""
-        return None
+        """How the divisions the solve chooses from are read, as this solver asks
+        for them, or ``None`` where the solve chooses none: the committed divisions
+        stand."""
+        if not self.joint:
+            return None
+        return DivisionMenus(tilings_from_menu=self._tilings_from_menu)
+
+    @property
+    def takes_span_overflow_tilings(self) -> bool:
+        """Takes span-overflow menus (``plan_allocation``'s
+        ``span_overflow_menus``): it takes tilings off its menus."""
+        return self.joint and self._tilings_from_menu
 
     def _relayout_pricing(self) -> RelayoutPricing | None:
         """What the relayout candidates are priced and bounded by, or ``None`` where
@@ -551,8 +580,11 @@ class ScratchpadAllocator:
         lx_relayout_plans: list[LXRelayoutPlan] | None,
     ) -> list[LXRelayoutPlan]:
         """The relayout plans the solve is built around: collected here, or the
-        caller's when it already collected them. Base: the placement solver's."""
+        caller's when it already collected them. Joint selection derives its own
+        divisions, so fixed-division plans do not apply to it."""
         assert self.layout_planning is not None
+        if self.joint:
+            return []
         # TODO(#7152): no solver supports paired buffers since the greedy
         # solver's removal (#6951), so the placement-path relayout machinery
         # this gate guards (collect_lx_relayout_plans, the paired-group
@@ -582,13 +614,28 @@ class ScratchpadAllocator:
         lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
+        """Buffers to hand the solver: fixed-division LifetimeBoundBuffers, or, for
+        a joint solve, the buffers with their candidate divisions.
 
-        ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
+        ``program`` is ``graph``'s, built by ``plan_allocation``; placement prices
         nothing and ignores it. ``lx_relayout_plans`` are the plans
         :meth:`_relayout_plans_for_solve` gave."""
         assert self._optimization_graph is not None
-        return placement_buffers(self._optimization_graph, lx_relayout_plans or ())
+        if not self.joint:
+            return placement_buffers(self._optimization_graph, lx_relayout_plans or ())
+        # The post-loop drain plans were validated exactly once, by the read of the
+        # solve: the residency gate, the lifetime extension and the push must all
+        # consume this same object.
+        self._validated_drain_plans = solve_facts(self._optimization_graph).drain_plans
+        buffers, self._carry_ownership = prepare_buffers(
+            self._optimization_graph,
+            graph,
+            program=program,
+            size=self.size,
+            layout_planning=self.layout_planning,
+            cost_params=_COST_PARAMS,
+        )
+        return buffers
 
     def _solve(
         self,
@@ -598,8 +645,20 @@ class ScratchpadAllocator:
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``, or the
-        family's plan of the buffers; ``program`` (``graph``'s) is unused."""
+        """Assign LX addresses: the joint solve of divisions and placement, or
+        placement-only ``plan_layout`` (the family's plan of the buffers);
+        ``program`` (``graph``'s) is unused by placement."""
+        if self.joint:
+            return solve_allocation(
+                solver,
+                graph,
+                self._optimization_graph,
+                self._hardware,
+                program=program,
+                size=self.size,
+                layout_planning=self.layout_planning,
+                span_overflow_menus=span_overflow_menus,
+            )
         if isinstance(solver, BufferedFamily):
             return solver.plan(joint=False)
         return solver.plan_layout(log_lx_usage=True)
@@ -609,6 +668,9 @@ class ScratchpadAllocator:
         allocation: Sequence[LifetimeBoundBuffer],
         graph: GraphLowering,
     ) -> list[LXRelayoutPlan]:
+        if self.joint:
+            # Turn the solver's fired relayouts into materializable plans.
+            return finalize_lx_relayouts(allocation)
         plans = [plan for buffer in allocation for plan in buffer.lx_relayout_plans]
         if not plans:
             return []
@@ -643,7 +705,13 @@ class ScratchpadAllocator:
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
         """Hook run after the solve and the relayout finalization, before the
-        plan is applied. Base: nothing to check."""
+        plan is read onto the graph. Placement has nothing to check; a joint solve
+        checks each drain it committed to LX against the carry's division pairs,
+        before anything is written."""
+        if self.joint:
+            check_drain_division_pairs(
+                allocation, self._validated_drain_plans, self._carry_ownership
+            )
 
     def _read_back(
         self,
@@ -686,7 +754,14 @@ class ScratchpadAllocator:
     def _log_plan(
         self, graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
     ) -> None:
-        """Log what the solve decided, after it is applied. Base: nothing."""
+        """Log what the solve decided, after it is applied. Placement logs
+        nothing."""
+        if self.joint:
+            log_solver_decisions(graph, allocation)
+            self._warn_spilled_carries(allocation)
+
+    def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
+        warn_spilled_carries(allocation, self._carry_ownership)
 
     def _get_spill_reasons(
         self,
@@ -700,6 +775,8 @@ class ScratchpadAllocator:
         check. Anything spilled without one simply did not fit once the
         higher-value buffers were placed.
         """
+        if self.joint:
+            return spill_reasons(graph, allocation)
         reasons: dict[str, str] = {}
         for b in allocation:
             if b.address is None:
@@ -1130,148 +1207,6 @@ def spill_reasons(
     return reasons
 
 
-@_time_hooks
-class CoOptimizingAllocator(ScratchpadAllocator):
-    _division_is_fixed = False
-
-    def __init__(
-        self,
-        layout_planning: Any,
-        size: int,
-        pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-        post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-    ):
-        """Joint core-division + LX-placement allocator.
-
-        Args:
-            layout_planning: Class of a core-division-aware solver -- the
-                OR-Tools ``OrToolsFamily`` (ILP) or ``SAFamily``. This
-                allocator drives the *joint* entry point, so it needs a solver
-                that chooses core divisions rather than a plain
-                ``MemoryPlanSolver``. The
-                ortools-missing fallback to first-fit placement lives in
-                :func:`select_allocator`, which never constructs this
-                allocator without a valid factory.
-            pre_optimization_passes: Graph passes applied before layout planning.
-            post_optimization_passes: Graph passes applied after layout planning.
-        """
-        super().__init__(
-            layout_planning=layout_planning,
-            size=size,
-            pre_optimization_passes=pre_optimization_passes,
-            post_optimization_passes=post_optimization_passes,
-        )
-        # Narrow the base's ``type[MemoryPlanSolver]`` annotation: the joint
-        # entry point requires the core-division interface.
-        self.layout_planning = layout_planning
-        # The loop carries the last buffer build tied to their writers.
-        self._carry_ownership = CarryOwnership()
-        self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
-        self._tilings_from_menu = layout_planning.tilings_from_menu()
-        if config.lx_planner_relayout and not self._decides_lx_relayouts:
-            logger.debug(
-                "%s does not decide LX relayouts; continuing without relayout",
-                layout_planning.__name__,
-            )
-
-    def _relayout_plans_for_solve(
-        self,
-        graph: GraphLowering,
-        lx_relayout_plans: list[LXRelayoutPlan] | None,
-    ) -> list[LXRelayoutPlan]:
-        # Joint selection derives its own divisions; fixed-division plans do not apply.
-        return []
-
-    def _prepare_buffers(
-        self,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        # The post-loop drain plans were validated exactly once, by the read of the
-        # solve: the residency gate, the lifetime extension and the push must all
-        # consume this same object.
-        assert self._optimization_graph is not None
-        self._validated_drain_plans = solve_facts(self._optimization_graph).drain_plans
-        buffers, self._carry_ownership = prepare_buffers(
-            self._optimization_graph,
-            graph,
-            program=program,
-            size=self.size,
-            layout_planning=self.layout_planning,
-            cost_params=_COST_PARAMS,
-        )
-        return buffers
-
-    def _division_menus(self) -> DivisionMenus:
-        """How the divisions the solve chooses from are read, as this solver asks
-        for them."""
-        return DivisionMenus(tilings_from_menu=self._tilings_from_menu)
-
-    @property
-    def takes_span_overflow_tilings(self) -> bool:
-        """Takes span-overflow menus (``plan_allocation``'s
-        ``span_overflow_menus``): it takes tilings off its menus."""
-        return self._tilings_from_menu
-
-    def _solve(
-        self,
-        solver: MemoryPlanSolver | BufferedFamily,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        return solve_allocation(
-            solver,
-            graph,
-            self._optimization_graph,
-            self._hardware,
-            program=program,
-            size=self.size,
-            layout_planning=self.layout_planning,
-            span_overflow_menus=span_overflow_menus,
-        )
-
-    def _finalize_lx_relayout_allocation(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        graph: GraphLowering,
-    ) -> list[LXRelayoutPlan]:
-        """Turn the solver's fired relayouts into materializable plans."""
-        return finalize_lx_relayouts(allocation)
-
-    def _post_solve(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Any],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
-        """Check each drain the solve committed to LX against the carry's
-        division pairs, before anything is written."""
-        check_drain_division_pairs(
-            allocation, self._validated_drain_plans, self._carry_ownership
-        )
-
-    def _log_plan(
-        self, graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> None:
-        log_solver_decisions(graph, allocation)
-        self._warn_spilled_carries(allocation)
-
-    def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
-        warn_spilled_carries(allocation, self._carry_ownership)
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[LifetimeBoundBuffer],
-    ) -> dict:
-        return spill_reasons(graph, allocation)
-
-
 def _cpsat_solver_class() -> Any:
     """``OrToolsFamily``, or ``FirstFitLayoutSolver`` when ortools is
     unavailable.
@@ -1311,7 +1246,7 @@ def select_allocator() -> ScratchpadAllocator:
 
     * Without ``co_optimizing_lx_planning``, returns a :class:`ScratchpadAllocator`
       instance that solves for LX placement only.
-    * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
+    * With ``co_optimizing_lx_planning``, returns a joint :class:`ScratchpadAllocator`
       instance. ``"simulated_annealing"`` is served by
       :class:`SAFamily`, the joint work-division + LX engine.
       Otherwise a core-division-capable factory (currently only ``"cpsat"``, and
@@ -1354,7 +1289,7 @@ def select_allocator() -> ScratchpadAllocator:
 
     if config.co_optimizing_lx_planning:
         if config.layout_solver == "simulated_annealing":
-            return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
+            return ScratchpadAllocator(layout_planning=SAFamily, size=size, joint=True)
         if not solver_cls.chooses_core_divisions():
             raise ValueError(
                 f"co_optimizing_lx_planning=True with layout_solver="
@@ -1368,10 +1303,11 @@ def select_allocator() -> ScratchpadAllocator:
         # chooses_core_divisions() holds exactly for CoreDivisionLayoutSolver
         # subclasses (MemoryPlanSolver.__init_subclass__ checks it) and for a
         # solver family.
-        return CoOptimizingAllocator(
+        return ScratchpadAllocator(
             layout_planning=solver_cls,
             size=size,
             post_optimization_passes=post_optimization_passes,
+            joint=True,
         )
 
     return ScratchpadAllocator(
@@ -1386,7 +1322,7 @@ def solve_decides_work_division() -> bool:
     enumerate, so work division can be left to it (``defer_work_division``).
 
     True exactly when :func:`select_allocator` builds a
-    :class:`CoOptimizingAllocator` with a native core-division engine: simulated
+    :class:`ScratchpadAllocator` with a native core-division engine: simulated
     annealing, or CP-SAT with ortools. Keep the two in step. Every
     placement-only allocator keeps the committed split as it is.
     """
@@ -1424,10 +1360,7 @@ def allocator_plans_span_overflow(
     del graph
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
-    return (
-        isinstance(allocator, CoOptimizingAllocator)
-        and allocator.takes_span_overflow_tilings
-    )
+    return allocator.takes_span_overflow_tilings
 
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
