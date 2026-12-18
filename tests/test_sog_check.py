@@ -46,12 +46,20 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.optimizer.nodes import InputNode, PointwiseNode
+from torch_spyre._inductor.optimizer.nodes import (
+    InputNode,
+    PointwiseNode,
+    stick_host_dim,
+)
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
 from torch_spyre._inductor.optimizer.steps import CopyOut, Relayout, Restickify
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
+from torch_spyre._inductor.stick_directives import (
+    LayoutDirective,
+    RestickifyDirective,
+)
 
 SPYRE = torch.device("spyre", 0)
 HARDWARE = dataclasses.replace(SPYRE_V1, cores=4, lx_bytes=1024)
@@ -131,6 +139,8 @@ def test_always_names_one_function_per_always_on_rule():
         "lx_no_overlap",
         "in_place",
         "restickify_where_stick_differs",
+        "stick_is_the_directive",
+        "restickify_serves_its_directive",
         "steps_read_their_input",
         "consumer_reads_the_edge_view",
     ]
@@ -363,6 +373,50 @@ def test_restickify_where_stick_differs_leaves_an_unknown_stick_alone():
     graph, a, b, step = restickified()
     step.write_stick_axis = None
     assert check_decisions(graph, HARDWARE) == []
+
+
+def test_stick_is_the_directive_accepts_the_pinned_stick():
+    graph, (a, _, _) = chain()
+    a.layout_directive = LayoutDirective("n0", tiled_layout([4, 128]))
+    a.stick = stick_host_dim(a.layout)
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_stick_is_the_directive_rejects_a_moved_stick():
+    graph, (a, _, _) = chain()
+    a.layout_directive = LayoutDirective("n0", tiled_layout([4, 128], [1, 0]))
+    a.stick = stick_host_dim(a.layout)
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("stick_is_the_directive", "n0")
+    ]
+
+
+def directed():
+    graph, a, b, step = restickified()
+    step.directive = RestickifyDirective("n1", "n0", 0, tiled_layout([4, 128], [1, 0]))
+    graph.restickify_directives = (step.directive,)
+    return graph, step
+
+
+def test_restickify_serves_its_directive_accepts_the_step_that_serves_it():
+    graph, _ = directed()
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_restickify_serves_its_directive_rejects_a_step_with_another_stick():
+    graph, step = directed()
+    step.layout = tiled_layout([4, 128])
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("restickify_serves_its_directive", "r")
+    ]
+
+
+def test_restickify_serves_its_directive_rejects_a_directive_no_step_serves():
+    graph, step = directed()
+    step.directive = None
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("restickify_serves_its_directive", "n1")
+    ]
 
 
 def test_a_restickify_may_not_read_a_core_sliced_resident_source():

@@ -96,6 +96,8 @@ from torch_spyre._inductor.optimizer.tiling import TileSpec
 if TYPE_CHECKING:
     from torch._inductor.ir import Buffer
 
+    from torch_spyre._inductor.stick_directives import LayoutDirective
+
     from torch_spyre._inductor.optimizer.hardware import OpFactory
 
 
@@ -138,6 +140,9 @@ class OpNode(ABC):
     division_menu: DivisionMenu | None = None
     # For a graph input: the node that took its LX address in place.
     handoff_child: str | None = None
+    # The beam's layout for the buffer, which pins ``stick``; ``None`` for a
+    # buffer a pass made after the beam.
+    layout_directive: "LayoutDirective | None" = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""

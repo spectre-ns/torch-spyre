@@ -4350,3 +4350,39 @@ def test_a_kernel_source_shares_its_common_loop_prefix():
 
     assert shared_loop_depth(_LoopStub((0, 1), [2, 3]), _LoopStub((0, 2), [2, 3])) == 1
     assert shared_loop_depth(_LoopStub((0,), [4]), _LoopStub((0,), [4])) == 1
+
+
+def test_the_beam_decisions_are_pinned_in_the_optimization_graph():
+    """finalize_layouts records the beam's layouts and restickifies as directives,
+    and LX planning pins them: each restickify step serves one, and the plan check
+    finds every buffer at the stick the beam chose."""
+    import torch_spyre._inductor.optimizer.apply_plan as _apply_plan
+    from torch_spyre._inductor.optimizer.steps import Restickify
+
+    graphs = []
+    check_decisions = _apply_plan.check_decisions
+
+    def capturing_check(graph, hardware):
+        violations = check_decisions(graph, hardware)
+        graphs.append((graph, violations))
+        return violations
+
+    a, x = torch.randn(S, S), torch.randn(S, S)
+    with (
+        config.patch(lx_planning=True),
+        patch.object(_apply_plan, "check_decisions", capturing_check),
+    ):
+        compare_with_cpu(lambda a, x: a.t() + x, a, x)
+
+    assert graphs, "LX planning did not check a plan"
+    for graph, violations in graphs:
+        assert violations == []
+        steps = [step for step in graph.order if isinstance(step, Restickify)]
+        assert steps and all(step.directive is not None for step in steps)
+        assert {id(s.directive) for s in steps} == {
+            id(d) for d in graph.restickify_directives
+        }
+        pinned = [node for node in graph.nodes if node.layout_directive is not None]
+        assert pinned and all(
+            node.layout_directive.source == "beam search" for node in pinned
+        )
