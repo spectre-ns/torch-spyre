@@ -27,6 +27,7 @@ from typing import Optional, TYPE_CHECKING
 from sympy import Expr, Integer, Symbol, divisors
 from torch._inductor.dependencies import Dep, MemoryDep
 from torch._inductor.graph import GraphLowering
+from torch._inductor.virtualized import V
 from torch._inductor.ir import (
     ComputedBuffer,
     DeviceCopy,
@@ -62,7 +63,7 @@ from .ir import (
 )
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
-from .padding import pad_iteration_space
+from .padding import is_restickify_op, pad_iteration_space
 from .lx_read_contracts import (
     LocalReadGeometry,
     has_partial_read,
@@ -72,6 +73,7 @@ from .pass_utils import (
     PerCoreView,
     SchedNodeArg,
     concretize_expr,
+    host_coordinates,
     device_coordinates,
     get_mem_deps_from_rw,
     indirect_store_entry_syms,
@@ -92,6 +94,7 @@ from .pass_utils import (
     _prepare_per_core_view,
     tile_ownership_view,
 )
+from .directives import Directive, WorkDivEntry, op_directive, op_operand_tags
 from .propagate_hints import get_op_hints
 from .scratchpad.plan_solver import CoreDivisionAndTiling
 from .optimizer.tiling import TileAxis, TileSpec
@@ -2153,7 +2156,115 @@ def _work_div_hint_by_name(op: ComputedBuffer) -> dict[str, int]:
 
 
 def has_work_div_hint(op: ComputedBuffer) -> bool:
-    return any(hint_dict.get("work_div") for hint_dict in get_op_hints(op).values())
+    """Whether ``op`` carries a user ``work_div``: a ``spyre_hint`` scope or a
+    ``spyre_directive``."""
+    return directive_work_div(op) is not None or any(
+        hint_dict.get("work_div") for hint_dict in get_op_hints(op).values()
+    )
+
+
+def directive_work_div(op: Operation) -> Optional[Directive]:
+    """``op``'s ``spyre_directive``, when it has a ``work_div``."""
+    directive = op_directive(op)
+    return directive if directive is not None and directive.work_div else None
+
+
+def _operand_buffer(entry: WorkDivEntry) -> str | None:
+    """The buffer a directive's work_div key names."""
+    if entry.operand.startswith("input="):
+        return entry.operand.removeprefix("input=")
+    for candidate in all_ops(V.graph.operations):
+        if entry.operand in op_operand_tags(candidate):
+            return candidate.get_name()
+    return None
+
+
+def _operand_read(op: ComputedBuffer, operand: str) -> tuple[MemoryDep, str] | None:
+    """``op``'s read of ``operand``, directly or through restickify copies, as
+    the dep and the name of the buffer it reads."""
+    for dep in op_read_writes(op).reads:
+        if not isinstance(dep, MemoryDep):
+            continue
+        name = dep.name
+        for _ in range(8):
+            if name == operand:
+                return dep, dep.name
+            producer = V.graph.get_buffer(name)
+            if not is_restickify_op(producer, V.graph):
+                break
+            reads = [
+                d for d in op_read_writes(producer).reads if isinstance(d, MemoryDep)
+            ]
+            if len(reads) != 1:
+                break
+            name = reads[0].name
+    return None
+
+
+def _resolve_directive_work_div(op: ComputedBuffer) -> dict[Symbol, int]:
+    """Each work_div entry of ``op``'s directive, as the loop variable that
+    indexes that axis in ``op``'s read of the operand, and its split."""
+    directive = directive_work_div(op)
+    assert directive is not None
+    where = f"spyre_directive at {directive.source}"
+    if not isinstance(op, ComputedBuffer) or not isinstance(
+        op.data, (Pointwise, Reduction)
+    ):
+        raise Unsupported(
+            f"{where}: work_div applies to a pointwise or reduction op, not "
+            f"{op.get_name()} ({type(getattr(op, 'data', op)).__name__})"
+        )
+    it_space = iteration_space_from_op(op)
+    splits: dict[Symbol, int] = {}
+    for entry in directive.work_div:
+        operand = _operand_buffer(entry)
+        read = None if operand is None else _operand_read(op, operand)
+        if read is None:
+            raise Unsupported(
+                f"{where}: {op.get_name()} does not read the work_div key "
+                f"({entry.operand}) any more"
+            )
+        dep, read_name = read
+        coords = host_coordinates(V.graph.get_buffer(read_name).get_layout(), dep, None)
+        coord = coords[entry.axis] if entry.axis < len(coords) else None
+        if not isinstance(coord, Symbol) or coord not in it_space:
+            raise Unsupported(
+                f"{where}: axis {entry.axis} of the work_div key is read as "
+                f"{coord} by {op.get_name()}, not by one loop variable"
+            )
+        if splits.setdefault(coord, entry.split) != entry.split:
+            raise Unsupported(
+                f"{where}: work_div splits {splits[coord]} and {entry.split} "
+                f"name the same loop variable {coord} of {op.get_name()}"
+            )
+    return splits
+
+
+def resolved_work_div(
+    op: ComputedBuffer, it_space: dict[Symbol, Expr]
+) -> dict[Symbol, int] | None:
+    """The user's splits of ``op`` by loop variable: its ``spyre_hint`` scopes
+    and its ``spyre_directive``, which must agree where both name a variable.
+
+    A directive is resolved once per graph (later passes may put copies between
+    the op and its operands) and kept by id.
+    """
+    hinted = _resolve_work_div_hint(op, it_space)
+    directive = directive_work_div(op)
+    if directive is None:
+        return hinted
+    cache = V.graph.__dict__.setdefault("_spyre_directive_splits", {})
+    if directive.ident not in cache:
+        cache[directive.ident] = _resolve_directive_work_div(op)
+    pinned: dict[Symbol, int] = cache[directive.ident]
+    for sym, split in (hinted or {}).items():
+        if pinned.get(sym, split) != split:
+            raise Unsupported(
+                f"spyre_directive at {directive.source}: work_div splits "
+                f"{op.get_name()}'s {sym} {pinned[sym]} ways, but a spyre_hint "
+                f"scope splits it {split} ways"
+            )
+    return {**(hinted or {}), **pinned}
 
 
 def has_resolved_work_div_hint(op: ComputedBuffer) -> bool:
@@ -2168,7 +2279,7 @@ def has_resolved_work_div_hint(op: ComputedBuffer) -> bool:
     return (
         isinstance(op.data, (Pointwise, Scan, Reduction))
         and has_work_div_hint(op)
-        and _resolve_work_div_hint(op, iteration_space_from_op(op)) is not None
+        and resolved_work_div(op, iteration_space_from_op(op)) is not None
     )
 
 
@@ -2201,11 +2312,13 @@ def _apply_user_hint(
     blocked: set[Symbol] | None = None,
     allowed_splits: dict[Symbol, frozenset[int]] | None = None,
     min_splits: dict[Symbol, int] | None = None,
+    strict: bool = False,
 ) -> dict[Symbol, int]:
     """Apply legal splits in insertion order, pruning lower-priority overflows.
 
     ``min_splits`` are the op's span floors (:func:`span_floors`); a hinted
-    split below one raises ``Unsupported``.
+    split below one raises ``Unsupported``. ``strict`` (a ``spyre_directive``)
+    raises instead of pruning a split that overflows ``max_cores``.
     """
     op_name = op.get_name()
     blocked = blocked or set()
@@ -2249,6 +2362,11 @@ def _apply_user_hint(
             )
 
         next_cores = cores_used * split
+        if next_cores > max_cores and strict:
+            raise Unsupported(
+                f"work_division_hint: {op_name} spyre_directive splits need "
+                f"{next_cores} cores, more than SENCORES={max_cores}."
+            )
         if next_cores > max_cores:
             logger.info(
                 "work_division_hint: %s skipping named dim(s) %s (split=%s) "
@@ -2540,9 +2658,7 @@ def work_distribution_pass(
                 shard_splits,
             )
     if shard_splits or not config.ignore_work_division_hints:
-        user_splits = shard_splits or _resolve_work_div_hint(
-            op, oi_space.it_space_adjusted
-        )
+        user_splits = shard_splits or resolved_work_div(op, oi_space.it_space_adjusted)
         if user_splits is not None:
             user_splits = _apply_user_hint(
                 op,
@@ -2553,6 +2669,7 @@ def work_distribution_pass(
                 blocked,
                 allowed_splits,
                 min_splits=committed_splits,
+                strict=not shard_splits and directive_work_div(op) is not None,
             )
             _commit_user_splits(op, user_splits)
 
