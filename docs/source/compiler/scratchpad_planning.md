@@ -413,6 +413,10 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 3. **Layout planning.** The solver partitions off every barred buffer
    (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
    rest it can fit; whatever is left gets `address=None` and stays on HBM.
+   First-fit and best-fit place with no search (`places_without_search`): what
+   they place is read onto the optimization graph first, and a graph with every
+   decision made (`SpyreOptimizationGraph.under_constrained` is false) is not
+   solved again. Any other solver runs when a decision is open.
 4. **Apply the plan.** The solver's choices are read onto the optimization
    graph, and `apply_plan` (`optimizer/apply_plan.py`) writes it into the
    lowered graph: the coarse tilings, the work divisions, then each placement as

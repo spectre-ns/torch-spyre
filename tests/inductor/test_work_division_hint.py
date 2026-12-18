@@ -23,7 +23,7 @@ import math
 import regex as re
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch as mock_patch
+from unittest.mock import MagicMock, PropertyMock, patch as mock_patch
 
 import pytest
 import sympy
@@ -921,6 +921,13 @@ def test_allocator_reuses_only_unmodified_plans(plans, prepass):
             return_value=SpyreOptimizationGraph(solve=SolveFacts()),
         ) as build,
         mock_patch.object(allocator_module, "placement_buffers", return_value=[]),
+        # The stand-in graph has nothing open of its own; the solve is what it reaches.
+        mock_patch.object(
+            SpyreOptimizationGraph,
+            "under_constrained",
+            new_callable=PropertyMock,
+            return_value=True,
+        ),
         mock_patch.object(allocator, "_build_solver", side_effect=StopIteration),
         pytest.raises(StopIteration),
     ):
@@ -4389,3 +4396,80 @@ def test_hinted_view_fx_rewrite_and_refusals(monkeypatch, leading_batch, violati
         rewritten = str(graph)
         pass_module.materialize_hinted_views(graph)
         assert str(graph) == rewritten, "A second pass duplicated the materialization"
+
+
+def _plan_with_hooks_mocked(solver_cls, graph):
+    """Run ``plan_allocation`` with every step but the order of the solve and the
+    read-back replaced; returns the mocks."""
+    allocator = ScratchpadAllocator(solver_cls, 256)
+    calls = MagicMock()
+    calls._solve.return_value = []
+    calls._finalize_lx_relayout_allocation.return_value = []
+    calls._get_spill_reasons.return_value = {}
+    with (
+        mock_patch.object(allocator_module, "LoopProgram"),
+        mock_patch.multiple(
+            allocator,
+            _run_passes=calls._run_passes,
+            _relayout_plans_for_solve=MagicMock(return_value=[]),
+            _build_optimization_graph=MagicMock(
+                side_effect=lambda *a, **k: setattr(
+                    allocator, "_optimization_graph", graph
+                )
+            ),
+            _prepare_buffers=MagicMock(return_value=[]),
+            _build_solver=calls._build_solver,
+            _solve=calls._solve,
+            _finalize_lx_relayout_allocation=calls._finalize_lx_relayout_allocation,
+            _post_solve=calls._post_solve,
+            _read_back=calls._read_back,
+            _apply_allocation=calls._apply_allocation,
+            _get_spill_reasons=calls._get_spill_reasons,
+            _log_plan=calls._log_plan,
+            _log_lx_pinning=calls._log_lx_pinning,
+        ),
+    ):
+        allocator.plan_allocation(SimpleNamespace(operations=[]))
+    return calls
+
+
+def test_a_first_fit_placement_is_read_onto_the_graph_and_not_solved_again():
+    """Its placement pins the graph, so nothing is left to solve."""
+    graph = SpyreOptimizationGraph(solve=SolveFacts())
+    calls = _plan_with_hooks_mocked(FirstFitLayoutSolver, graph)
+    assert calls._solve.call_count == 1
+    assert calls._read_back.call_count == 1
+    names = [call[0] for call in calls.mock_calls]
+    assert names.index("_solve") < names.index("_read_back")
+    assert names.index("_read_back") < names.index("_apply_allocation")
+
+
+def test_a_graph_with_nothing_open_is_read_back_from_no_buffer():
+    graph = SpyreOptimizationGraph(solve=SolveFacts())
+    calls = _plan_with_hooks_mocked(_NoSearchlessSolver, graph)
+    calls._solve.assert_not_called()
+    calls._build_solver.assert_not_called()
+    assert calls._read_back.call_count == 1
+    assert calls._read_back.call_args.args[1:] == ([], [])
+
+
+def test_a_solver_that_searches_runs_when_a_decision_is_open():
+    graph = SpyreOptimizationGraph(solve=SolveFacts())
+    with mock_patch.object(
+        SpyreOptimizationGraph,
+        "under_constrained",
+        new_callable=PropertyMock,
+        return_value=True,
+    ):
+        calls = _plan_with_hooks_mocked(_NoSearchlessSolver, graph)
+    assert calls._solve.call_count == 1
+    assert calls._read_back.call_count == 1
+
+
+class _NoSearchlessSolver(FirstFitLayoutSolver):
+    """First-fit that says it searches: the allocator solves it when the graph is
+    open, and only then."""
+
+    @classmethod
+    def places_without_search(cls) -> bool:
+        return False

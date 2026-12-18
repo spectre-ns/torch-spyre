@@ -96,6 +96,10 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
     """
 
     @classmethod
+    def places_without_search(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_paired_buffers(cls) -> bool:
         return False
 

@@ -270,6 +270,7 @@ _TIMED_HOOKS = {
     "_solve": "solve",
     "_finalize_lx_relayout_allocation": "finalize_relayout",
     "_post_solve": "post_solve",
+    "_read_back": "pin_allocation",
     "_get_spill_reasons": "spill_reasons",
     "_apply_allocation": "push_allocation",
     "_log_lx_pinning": "log_pinning",
@@ -435,17 +436,57 @@ class ScratchpadAllocator:
             lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow_menus,
         )
+        # First-fit and best-fit decide placement with no search: what they place is
+        # read onto the graph as pins, and a graph with every decision made has
+        # nothing left to solve. Anything else is solved when a decision is open.
+        pinned = self._places_without_search()
+        allocation: Sequence[Any] = []
+        accepted_lx_relayouts: list[LXRelayoutPlan] = []
+        if pinned:
+            allocation, accepted_lx_relayouts = self._pin_solution(
+                buffers, graph, program, span_overflow_menus
+            )
+        assert self._optimization_graph is not None
+        if self._optimization_graph.under_constrained:
+            allocation, accepted_lx_relayouts = self._pin_solution(
+                buffers, graph, program, span_overflow_menus
+            )
+        elif not pinned:
+            # Nothing is open: the plan is the graph's own, read back from no buffer.
+            self._read_back(graph, allocation, accepted_lx_relayouts)
+        self._apply_allocation(graph, allocation, accepted_lx_relayouts)
+        reasons = self._get_spill_reasons(graph, allocation)
+        self._log_plan(graph, allocation)
+        self._log_lx_pinning(graph, reasons)
+        self._run_passes(self.post_optimization_passes, graph)
+
+    def _places_without_search(self) -> bool:
+        """Whether the solver this allocator feeds places by one greedy pass, so its
+        placement is read onto the graph before the graph is asked what is open."""
+        layout_planning = self.layout_planning
+        return (
+            isinstance(layout_planning, type)
+            and issubclass(layout_planning, MemoryPlanSolver)
+            and layout_planning.places_without_search()
+        )
+
+    def _pin_solution(
+        self,
+        buffers: Sequence[Any],
+        graph: GraphLowering,
+        program: LoopProgram,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None,
+    ) -> tuple[Sequence[Any], list[LXRelayoutPlan]]:
+        """Solve over ``buffers``, check what the solver placed, and read it onto
+        the optimization graph."""
         solver = self._build_solver(buffers)
         allocation = self._solve(
             solver, graph, program=program, span_overflow_menus=span_overflow_menus
         )
         accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
         self._post_solve(graph, allocation, accepted_lx_relayouts)
-        self._apply_allocation(graph, allocation, accepted_lx_relayouts)
-        reasons = self._get_spill_reasons(graph, allocation)
-        self._log_plan(graph, allocation)
-        self._log_lx_pinning(graph, reasons)
-        self._run_passes(self.post_optimization_passes, graph)
+        self._read_back(graph, allocation, accepted_lx_relayouts)
+        return allocation, accepted_lx_relayouts
 
     @staticmethod
     def _run_passes(
@@ -604,14 +645,14 @@ class ScratchpadAllocator:
         """Hook run after the solve and the relayout finalization, before the
         plan is applied. Base: nothing to check."""
 
-    def _apply_allocation(
+    def _read_back(
         self,
         graph: GraphLowering,
         allocation: Sequence[LifetimeBoundBuffer],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
-        """Read the solver's plan onto the optimization graph and apply it to
-        ``graph``."""
+        """Read the solver's plan onto the optimization graph: every field the
+        builder left open that the solver decided."""
         assert self._optimization_graph is not None and self._hardware is not None
         read_back_allocation(
             self._optimization_graph,
@@ -623,6 +664,15 @@ class ScratchpadAllocator:
                 allocation, set(graph.graph_input_names)
             ),
         )
+
+    def _apply_allocation(
+        self,
+        graph: GraphLowering,
+        allocation: Sequence[LifetimeBoundBuffer],
+        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
+    ) -> None:
+        """Write the plan the optimization graph holds into ``graph``."""
+        assert self._optimization_graph is not None and self._hardware is not None
         apply_plan(self._optimization_graph, graph, self._hardware)
         # The logs read residency off the solver's buffers, so record on them what
         # collective output staging placed.
