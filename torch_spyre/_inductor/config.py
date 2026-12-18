@@ -348,6 +348,12 @@ ignore_work_division_hints: bool = (
     os.environ.get("SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS", "0") == "1"
 )
 
+# Ignore the lx= key of spyre_directive(...): the planner decides residency.
+# (SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS also drops a directive's work_div=.)
+ignore_lx_directives: bool = (
+    os.environ.get("SPYRE_INDUCTOR_IGNORE_LX_DIRECTIVES", "0") == "1"
+)
+
 # Temporary kill switch for removing a proven-redundant read copy after LX
 # planning.  A failed proof leaves the original graph unchanged.
 read_copy_elision: bool = os.getenv("SPYRE_READ_COPY_ELISION", "1").lower() in (
