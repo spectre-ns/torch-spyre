@@ -37,6 +37,7 @@ from torch_spyre._inductor.optimizer.sa_family import AnnealNode, SAFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
+    InfeasiblePlan,
     LifetimeBoundBuffer,
 )
 
@@ -185,3 +186,35 @@ def test_a_plain_lifetime_buffer_takes_the_address_and_no_division():
         Solution(decisions={"p": NodeDecision(name="p", address=0)}), [buffer]
     )
     assert buffer.address == 0
+
+
+def _contenders(*directed: str) -> list[CoreDivisionBuffer]:
+    """Three one-core buffers live together, with room for two."""
+    menu = [CoreDivisionAndTiling(splits={1: 1})]
+    return [
+        CoreDivisionBuffer(
+            name,
+            1024,
+            [0, 1],
+            core_divisions=list(menu),
+            must_reside="f.py:1" if name in directed else None,
+        )
+        for name in ("a", "b", "c")
+    ]
+
+
+def test_a_directed_buffer_stays_in_lx_whatever_the_search_does():
+    for directed in ("a", "b", "c"):
+        family = SAFamily(replace(HARDWARE, lx_bytes=2048))
+        solution = family.solve(
+            family.encode(_contenders(directed), None), SolveSettings()
+        )
+        assert solution.decisions[directed].address is not None, directed
+        assert solution.decisions[directed].spill_reason is None, directed
+
+
+def test_directed_buffers_the_start_state_cannot_hold_are_infeasible():
+    family = SAFamily(replace(HARDWARE, lx_bytes=2048))
+    model = family.encode(_contenders("a", "b", "c"), None)
+    with pytest.raises(InfeasiblePlan, match=r"f\.py:1"):
+        family.solve(model, SolveSettings())

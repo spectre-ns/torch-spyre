@@ -145,6 +145,7 @@ def placement_buffers(
                 residency_reason=buffer.residency_reason,
                 lifetime=buffer.lifetime,
                 lx_view=buffer.lx_view,
+                must_reside=buffer.must_reside,
             )
         )
     if lx_relayout_plans:

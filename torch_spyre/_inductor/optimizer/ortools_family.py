@@ -237,7 +237,8 @@ def _exclusions(buffers: Sequence[LifetimeBoundBuffer], capacity_bytes: int) -> 
     by name; each reason is also written to its buffer's ``spill_reason``.
 
     A buffer with an ``untiled_bar`` is not barred here: the solve may choose a
-    tiling that lifts it."""
+    tiling that lifts it. A buffer a ``spyre_directive`` requires in LX
+    (``must_reside``) that is barred raises ``Unsupported``."""
     reasons: dict[str, str] = {}
     for buffer in buffers:
         if buffer.residency_reason is not None:
@@ -249,6 +250,7 @@ def _exclusions(buffers: Sequence[LifetimeBoundBuffer], capacity_bytes: int) -> 
             )
         else:
             buffer.spill_reason = None
+        buffer.require_residency(buffer.spill_reason)
         if buffer.spill_reason is not None:
             reasons[buffer.name] = buffer.spill_reason
     return reasons
@@ -2275,7 +2277,8 @@ class OrToolsFamily:
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
-        :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
+        :meth:`MemoryPlanSolver.partition`), pin in every buffer a
+        ``spyre_directive`` requires in LX, and install the per-buffer residency
         gate. In the joint model that gate is the slicing match, driven entirely
         by the precomputed ``cd_parent_matches`` pairs; placement-only buffers
         have no gate.
@@ -2285,6 +2288,12 @@ class OrToolsFamily:
         for name in forced:
             model.tag(name, _RESIDENCY)
             model.add(bufs[name].in_buffer == 0)
+        # A ``spyre_directive`` with lx=True: the buffer resides, or the solve is
+        # infeasible and the compile names it.
+        for sb in bufs.values():
+            if sb.buffer.must_reside is not None:
+                model.tag(sb.name, _RESIDENCY)
+                model.add(sb.in_buffer == 1)
         for sb in bufs.values():
             if sb.buffer.untiled_bar is None:
                 continue

@@ -21,7 +21,9 @@ import random as rnd
 import unittest
 from unittest import TestCase
 
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad.plan_solver import (
+    InfeasiblePlan,
     LifetimeBoundBuffer,
 )
 from torch_spyre._C import NativePermutationLayoutSolver
@@ -435,6 +437,55 @@ class SimulatedAnnealingTests(TestCase):
 @unittest.skipUnless(
     _STRESS, "set TORCH_SPYRE_STRESS_SCRATCHPAD=1 to run scratchpad stress tests"
 )
+class SimulatedAnnealingDirectiveTests(TestCase):
+    """A buffer a ``spyre_directive`` requires in LX starts there and no move takes
+    it out: there is no score penalty, so the annealer cannot trade it away."""
+
+    @staticmethod
+    def _contenders(directed=()):
+        # Three buffers live together with room for two. ``b`` and ``c`` are read
+        # often, so the annealer prefers them to ``a`` unless ``a`` is directed.
+        buffers = [
+            LifetimeBoundBuffer("a", 128, [0, 4]),
+            LifetimeBoundBuffer("b", 128, [0, 1, 2, 3, 4]),
+            LifetimeBoundBuffer("c", 128, [0, 1, 2, 3, 4]),
+        ]
+        for buffer in buffers:
+            if buffer.name in directed:
+                buffer.must_reside = "f.py:1"
+        return buffers
+
+    def _plan(self, buffers, seed, **kwargs):
+        solver = SimulatedAnnealingLayoutSolver(
+            buffers,
+            256,
+            128,
+            schedule=_short_schedule(),
+            random=rnd.Random(seed),
+            **kwargs,
+        )
+        return {b.name: b.address for b in solver.plan_layout()}
+
+    def test_without_a_directive_the_often_read_buffers_win(self):
+        for seed in range(5):
+            placed = self._plan(self._contenders(), seed)
+            self.assertIsNone(placed["a"], seed)
+
+    def test_a_directed_buffer_is_never_left_in_hbm(self):
+        for seed in range(10):
+            placed = self._plan(self._contenders(directed=("a",)), seed)
+            self.assertIsNotNone(placed["a"], seed)
+
+    def test_an_initial_layout_that_leaves_a_directed_buffer_out_is_infeasible(self):
+        # The permutation puts ``a`` last, so ``b`` and ``c`` fill LX before it.
+        with self.assertRaises(InfeasiblePlan):
+            self._plan(self._contenders(directed=("a",)), 0, initial=[1, 2, 0])
+
+    def test_directed_buffers_that_cannot_fit_together_raise_unsupported(self):
+        with self.assertRaisesRegex(Unsupported, r"f\.py:1"):
+            self._plan(self._contenders(directed=("a", "b", "c")), 0)
+
+
 class SimulatedAnnealingStressTests(TestCase):
     """Heavy version of SimulatedAnnealingTests: many seeds, larger problems and a
     longer cooling schedule. Not run by default."""

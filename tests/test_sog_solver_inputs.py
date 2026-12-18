@@ -23,6 +23,8 @@ import sympy
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.directives import Directive
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer import relayout_edges
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
@@ -57,9 +59,14 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     residency_by_buffer,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+    BestFitLayoutSolver,
+    FirstFitLayoutSolver,
+)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
+    LifetimeBoundBuffer,
     relayout_copy_name,
 )
 
@@ -743,3 +750,95 @@ def test_the_reader_leaves_out_the_reads_a_copy_cannot_serve():
     with mock.patch.object(relayout_edges, "read_relayout_edge") as read:
         assert reader.read() == {}
     read.assert_not_called()
+
+
+def test_a_directive_with_lx_false_gives_a_residency_reason_and_keeps_an_existing_one():
+    directed = {
+        "a": Directive("d0", "f.py:1", lx=False),
+        "b": Directive("d1", "f.py:2", lx=False),
+        "c": Directive("d2", "f.py:3", lx=True),
+    }
+    reasons = {"a": None, "b": "mutation target", "c": None, "d": None}
+    reader_module.pin_directed_residency(reasons, directed)
+    assert reasons == {
+        "a": "user directive at f.py:1: lx=False",
+        "b": "mutation target",
+        "c": None,
+        "d": None,
+    }
+
+
+def test_only_a_directive_with_lx_true_marks_a_buffer_as_required_in_lx():
+    directed = {
+        "a": Directive("d0", "f.py:1", lx=False),
+        "c": Directive("d2", "f.py:3", lx=True),
+    }
+    assert reader_module.must_reside(directed, "a") is None
+    assert reader_module.must_reside(directed, "c") == "f.py:3"
+    assert reader_module.must_reside(directed, "other") is None
+
+
+def test_a_required_buffer_that_may_not_reside_raises_naming_the_directive():
+    required = LifetimeBoundBuffer("x", 64, [0, 1], must_reside="f.py:3")
+    required.require_residency(None)
+    with pytest.raises(Unsupported, match=r"f\.py:3.*lx=True on x.*mutation target"):
+        required.require_residency("mutation target")
+    LifetimeBoundBuffer("y", 64, [0, 1]).require_residency("mutation target")
+
+
+def test_the_placement_buffer_carries_the_directive_that_requires_it_in_lx():
+    graph = graph_of(("a", op(0, must_reside="f.py:3")), ("b", op(1)))
+    assert [(b.name, b.must_reside) for b in placement_buffers(graph)] == [
+        ("a", "f.py:3"),
+        ("b", None),
+    ]
+
+
+def test_a_rule_that_bars_a_required_buffer_raises_when_the_facts_are_read():
+    directed = {
+        "a": Directive("d0", "f.py:1", lx=True),
+        "b": Directive("d1", "f.py:2", lx=False),
+    }
+    reader_module.require_directed_residency({"a": None, "b": "mutation"}, directed)
+    with pytest.raises(Unsupported, match=r"f\.py:1.*lx=True on a.*mutation"):
+        reader_module.require_directed_residency({"a": "mutation"}, directed)
+
+
+def _contenders(**directed: str) -> list[LifetimeBoundBuffer]:
+    """Three buffers live together with room for two. ``b`` and ``c`` are read
+    often over a short span, so first-fit places them first; ``a`` is read twice
+    over a long one."""
+    return [
+        LifetimeBoundBuffer("a", 128, [0, 5], must_reside=directed.get("a")),
+        LifetimeBoundBuffer("b", 128, [0, 1], must_reside=directed.get("b")),
+        LifetimeBoundBuffer("c", 128, [0, 1], must_reside=directed.get("c")),
+    ]
+
+
+@pytest.mark.parametrize("solver", [FirstFitLayoutSolver, BestFitLayoutSolver])
+def test_first_fit_orders_by_score_when_no_buffer_is_directed(solver):
+    placed = solver(_contenders(), 256).plan_layout()
+    assert {b.name: b.address for b in placed} == {"a": None, "b": 0, "c": 128}
+
+
+@pytest.mark.parametrize("solver", [FirstFitLayoutSolver, BestFitLayoutSolver])
+def test_first_fit_places_a_directed_buffer_before_the_rest(solver):
+    placed = solver(_contenders(a="f.py:7"), 256).plan_layout()
+    assert {b.name: b.address for b in placed} == {"a": 0, "b": 128, "c": None}
+
+
+@pytest.mark.parametrize("solver", [FirstFitLayoutSolver, BestFitLayoutSolver])
+def test_first_fit_raises_naming_the_directive_when_a_directed_buffer_cannot_fit(
+    solver,
+):
+    buffers = _contenders(a="f.py:7", b="f.py:8")
+    with pytest.raises(Unsupported, match=r"f\.py:8.*lx=True on b"):
+        solver(buffers, 128).plan_layout()
+
+
+def test_first_fit_raises_for_a_directed_buffer_a_rule_bars():
+    barred = LifetimeBoundBuffer(
+        "x", 128, [0, 1], residency_reason="mutation", must_reside="f.py:9"
+    )
+    with pytest.raises(Unsupported, match=r"f\.py:9.*mutation"):
+        FirstFitLayoutSolver([barred], 256).plan_layout()

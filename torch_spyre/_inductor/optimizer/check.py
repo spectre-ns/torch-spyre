@@ -361,6 +361,27 @@ def _in_place(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Violati
     return found
 
 
+def _lx_is_the_directive(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """A buffer a ``spyre_directive`` sets ``lx=False`` is not resident. ``lx=True``
+    is not judged here: a plan may fail to place the buffer for want of room, which
+    is the user's constraint to relax, not a planner bug; ``check_spyre_directives``
+    raises ``Unsupported`` for it, naming the directive."""
+    return [
+        Violation(
+            "lx_is_the_directive",
+            node.name,
+            f"is resident; the spyre_directive at {node.lx_directive.source} "
+            "set lx=False",
+        )
+        for node in graph.nodes
+        if node.lx_directive is not None
+        and node.lx_directive.lx is False
+        and node.resident
+    ]
+
+
 def _restickify_where_stick_differs(
     graph: SpyreOptimizationGraph, hardware: Hardware
 ) -> list[Violation]:
@@ -639,6 +660,7 @@ ALWAYS: tuple[Check, ...] = (
     _in_place,
     _restickify_where_stick_differs,
     _stick_is_the_directive,
+    _lx_is_the_directive,
     _restickify_serves_its_directive,
     _no_unplanned_ops,
     _steps_read_their_input,

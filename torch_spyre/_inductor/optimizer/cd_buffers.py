@@ -510,6 +510,7 @@ def build_cd_bound_buffers(
             boundary=BufferType.Output
             if output_name in graph_output_names
             else BufferType.Intermediate,
+            must_reside=info.must_reside,
         )
         if (
             op is not None

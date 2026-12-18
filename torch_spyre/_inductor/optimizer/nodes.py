@@ -97,6 +97,7 @@ from torch_spyre._inductor.optimizer.tiling import TileSpec
 if TYPE_CHECKING:
     from torch._inductor.ir import Buffer
 
+    from torch_spyre._inductor.directives import Directive
     from torch_spyre._inductor.stick_directives import (
         LayoutDirective,
         RestickifyDirective,
@@ -150,6 +151,9 @@ class OpNode(ABC):
     # The beam's layout for the buffer, which pins ``stick``; ``None`` for a
     # buffer a pass made after the beam.
     layout_directive: "LayoutDirective | None" = None
+    # The ``spyre_directive`` with ``lx=`` on the buffer, which pins ``resident``;
+    # ``None`` for a buffer with none.
+    lx_directive: "Directive | None" = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""

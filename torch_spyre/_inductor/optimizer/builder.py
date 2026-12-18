@@ -38,6 +38,7 @@ from torch_spyre._inductor.pass_utils import (
     trip_count_estimate,
     try_device_coordinates,
 )
+from torch_spyre._inductor.directives import op_lx_directive
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.boundary_clones import validated_drain_plans
 from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
@@ -363,6 +364,16 @@ class _Build:
         node.restickify_directive = restickify_directive(op)
         node.loop_path = counted_loop_path(op)
         node.layout_directive = layout_directive(op)
+        node.lx_directive = op_lx_directive(op)
+        if (
+            isinstance(node, OpaqueNode)
+            and node.lx_directive is not None
+            and node.lx_directive.lx
+        ):
+            raise Unsupported(
+                f"spyre_directive at {node.lx_directive.source}: lx=True on "
+                f"{node.name}, an op whose output the LX planner never places"
+            )
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
             node.core_division = committed_core_division(

@@ -59,6 +59,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
+    InfeasiblePlan,
     LifetimeBoundBuffer,
     MemoryPlanSolver,
 )
@@ -154,6 +155,11 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         self._all_buffers = self.buffers
         placeable, _ = self.partition()
         self.buffers = list(placeable)
+        # The buffers a ``spyre_directive`` requires in LX: the start state holds
+        # them and no move takes one out (there is no score penalty).
+        self._directed = [
+            i for i, b in enumerate(self.buffers) if b.must_reside is not None
+        ]
         self._skip_solve = not placeable
         if self._skip_solve:
             return
@@ -182,6 +188,19 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         self.plan = NativePermutationLayoutSolver(
             self.buffers, self.initial, size, alignment
         )
+        unmet = [
+            self.buffers[i]
+            for i in self._directed
+            if not self.plan.is_fully_allocated(i)
+        ]
+        if unmet:
+            raise InfeasiblePlan(
+                "the initial layout cannot hold the buffers a spyre_directive "
+                "requires in LX: "
+                + ", ".join(
+                    f"{b.name} (spyre_directive at {b.must_reside})" for b in unmet
+                )
+            )
         self.quality_logs: list[list[float]] = []
         self.temperature_logs: list[list[float]] = []
         self.best_quality = self.plan.quality()
@@ -219,6 +238,10 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
     def finalize(self) -> None:
         self.plan.finalize()
+
+    def _holds_directed(self, plan: NativePermutationLayoutSolver) -> bool:
+        """Whether ``plan`` holds every buffer a ``spyre_directive`` requires in LX."""
+        return all(plan.is_fully_allocated(i) for i in self._directed)
 
     def _is_optimal(self) -> bool:
         """True once every buffer is fully allocated below capacity.
@@ -361,9 +384,11 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         # bubble it forward one step at a time, recording the quality at each
         # position it visits.
         probe = plan.copy()
+        directed = bool(self._directed)
         if i != 0:
             probe.rotate(i, 0)
-            qualities[0] = probe.quality()
+            if not directed or self._holds_directed(probe):
+                qualities[0] = probe.quality()
         if allocated[i]:
             upper_bound = n - 1
         else:
@@ -383,7 +408,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
         for p in range(1, upper_bound + 1):
             probe.swap(p - 1)  # bubble x from position p-1 to position p
-            if p != i:
+            if p != i and (not directed or self._holds_directed(probe)):
                 qualities[p] = probe.quality()
 
         # Move scale streamed to the schedule: mean |Δquality| over the probed

@@ -25,6 +25,7 @@ from torch._inductor.ir import FlexibleLayout
 
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.directives import Directive
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -140,6 +141,7 @@ def test_always_names_one_function_per_always_on_rule():
         "in_place",
         "restickify_where_stick_differs",
         "stick_is_the_directive",
+        "lx_is_the_directive",
         "restickify_serves_its_directive",
         "no_unplanned_ops",
         "steps_read_their_input",
@@ -373,6 +375,24 @@ def test_restickify_where_stick_differs_rejects_the_same_stick():
 def test_restickify_where_stick_differs_leaves_an_unknown_stick_alone():
     graph, a, b, step = restickified()
     step.write_stick_axis = None
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_lx_is_the_directive_rejects_a_resident_buffer_set_lx_false():
+    graph, (a, _, _) = chain()
+    a.lx_directive = Directive("d0", "f.py:1", lx=False)
+    placed(a, 0)
+    (violation,) = check_decisions(graph, HARDWARE)
+    assert (violation.rule, violation.subject) == ("lx_is_the_directive", "n0")
+    assert "f.py:1" in violation.detail
+
+
+def test_lx_is_the_directive_accepts_what_it_names_and_leaves_lx_true_to_the_check():
+    graph, (a, b, _) = chain()
+    a.lx_directive = Directive("d0", "f.py:1", lx=False)
+    a.resident = False
+    b.lx_directive = Directive("d1", "f.py:2", lx=True)
+    b.resident = False  # unplaced for want of room: Unsupported, not a violation
     assert check_decisions(graph, HARDWARE) == []
 
 

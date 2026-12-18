@@ -97,6 +97,7 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermuta
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
+    InfeasiblePlan,
     LifetimeBoundBuffer,
     RelayoutCharge,
     RelayoutCopyBuffer,
@@ -104,6 +105,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     padded_bytes,
     padded_extent_along,
 )
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.family import (
     NodeDecision,
     Solution,
@@ -1017,6 +1019,8 @@ class AnnealNode:
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     relayout_parent: Optional[str] = None
     candidates: tuple["RelayoutCandidate", ...] = ()
+    # The ``spyre_directive`` (``file:line``) that requires the buffer in LX.
+    must_reside: Optional[str] = None
 
     @property
     def is_relayout_copy(self) -> bool:
@@ -1064,6 +1068,7 @@ def _node_of(buf: CoreDivisionBuffer) -> AnnealNode:
         first_use_is_read=buf.first_use_is_read,
         in_place_parents=tuple(buf.in_place_parents),
         residency_reason=buf.residency_reason,
+        must_reside=buf.must_reside,
         lifetime=buf.lifetime,
         divisions=tuple(buf.core_divisions),
         symbols=NodeSymbols(
@@ -1191,6 +1196,8 @@ class SAFamily:
         # of re-deriving them, which on a graph with thousands of relayout
         # copies was half of every move's eligibility work.
         self._eligible_mask: bytearray
+        # The buffers a ``spyre_directive`` requires in LX (``lx=True``).
+        self._directed: list[int] = []
 
     # -- public interface ----------------------------------------------------
 
@@ -1236,6 +1243,7 @@ class SAFamily:
         """Make ``model`` what the solve reads."""
         self._nodes = model.nodes
         self._cost_expr = model.cost_expr
+        self._directed = [i for i, n in enumerate(model.nodes) if n.must_reside]
 
     def _n_decisions(self) -> int:
         """The buffers that carry a division decision, which the step budget
@@ -1260,6 +1268,7 @@ class SAFamily:
         self._precompute_topology()
         self.chosen = self._seed_configs()
         self.packer = self._build_seed_packer()
+        self._require_directed_seed()
         self._flippable_ops = self._flippable()
         self._seed_state = self._snapshot()
 
@@ -2420,9 +2429,26 @@ class SAFamily:
                     ],
                     residency_reason=b.residency_reason,
                     lifetime=b.lifetime,
+                    must_reside=b.must_reside,
                 )
             )
         return out
+
+    def _require_directed_seed(self) -> None:
+        """Raise ``InfeasiblePlan`` unless the seed state holds every buffer a
+        ``spyre_directive`` requires in LX. Every state the search accepts after
+        it holds them too, so a plan never leaves one in HBM."""
+        unmet = self._unmet_directives()
+        if unmet:
+            raise InfeasiblePlan(
+                "the seed state cannot hold the buffers a spyre_directive requires "
+                "in LX: "
+                + ", ".join(
+                    f"{self._nodes[i].name} (spyre_directive at "
+                    f"{self._nodes[i].must_reside})"
+                    for i in unmet
+                )
+            )
 
     def _build_seed_packer(self) -> NativePermutationLayoutSolver:
         """Build the packer for the seed state: the per-core sizes ``chosen``
@@ -2463,9 +2489,14 @@ class SAFamily:
                 ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
         # Deep-copied so FirstFit lays out its own objects, never the ones the
         # solver mutates; SolverToPermutation reads addresses back by name.
-        pi = SolverToPermutation(
-            FirstFitLayoutSolver(copy.deepcopy(ff_bufs), self.limit, self.alignment)
-        ).permutation(ff_bufs)
+        try:
+            pi = SolverToPermutation(
+                FirstFitLayoutSolver(copy.deepcopy(ff_bufs), self.limit, self.alignment)
+            ).permutation(ff_bufs)
+        except Unsupported as error:
+            # A directed buffer the seed's first-fit cannot place: the seed
+            # divisions leave no room for it, which the fallback plan reports.
+            raise InfeasiblePlan(str(error)) from error
 
         return NativePermutationLayoutSolver(
             self._lifetime_buffers(sizes),
@@ -2596,6 +2627,14 @@ class SAFamily:
         return utils.to_fixed_us(
             self._companion_bytes(resident) / self._hbm_bytes_per_us
         )
+
+    def _unmet_directives(self) -> list[int]:
+        """The buffers a ``spyre_directive`` requires in LX that the current state
+        leaves in HBM: none, in any state the search accepts."""
+        if not self._directed:
+            return []
+        resident = self._resident_indices()
+        return [i for i in self._directed if i not in resident]
 
     def _score(self) -> int:
         """The shared objective for the current state, in integer fixed-point
@@ -3072,7 +3111,7 @@ class SAFamily:
         with_seams = self._score()
         snap = self._snapshot()
         self._switch_relayouts(seams, on=False)
-        if self._score() > with_seams:
+        if self._score() > with_seams or self._unmet_directives():
             self._adopt(snap)
 
     def _draw_layout_buffer(self) -> int:
@@ -3126,7 +3165,7 @@ class SAFamily:
                 return
             i = self._draw_layout_position()
             j = self._draw_layout_position()
-            if self.packer.rotate(i, j) < 0:
+            if self.packer.rotate(i, j) < 0 or self._unmet_directives():
                 self.packer.rotate(j, i)  # revert
 
     # -- state snapshots -----------------------------------------------------
@@ -3430,6 +3469,8 @@ class SAFamily:
         for j in order:
             packer.rotate(pos, j)
             pos = j
+            if self._unmet_directives():
+                continue
             candidate = self._score()
             delta = candidate - cur
             if delta <= 0 or self._rng.random() < math.exp(-delta / temperature):
@@ -3449,6 +3490,10 @@ class SAFamily:
             return self._step_reorder(temperature, cur)
         snap = self._snapshot()
         self._execute_move(name)
+        if self._unmet_directives():
+            # A directed buffer left LX: not a state the search may hold.
+            self._adopt(snap)
+            return cur
         new = self._score()
         delta = new - cur
         # `or` short-circuits, so the RNG is drawn only when delta > 0.
@@ -3499,7 +3544,7 @@ class SAFamily:
                         snap = self._snapshot()
                         self._flip_to(idx, config)
                         new = self._score()
-                        if new < cur:
+                        if new < cur and not self._unmet_directives():
                             cur = new
                             moved = improved = True
                             break

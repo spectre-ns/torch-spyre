@@ -209,6 +209,30 @@ def op_directive(op: Operation) -> Optional[Directive]:
     return None
 
 
+def op_lx_directive(op: Operation) -> Optional[Directive]:
+    """The directive on ``op``'s buffer, when it names a residency."""
+    directive = op_directive(op)
+    return directive if directive is not None and directive.lx is not None else None
+
+
+def lx_directed_buffers(graph: GraphLowering) -> dict[str, Directive]:
+    """Each op's buffer name to its directive, for the ops whose directive names
+    a residency (``lx=True`` or ``lx=False``), in program order."""
+    from .loop_node import all_ops
+
+    directed = {}
+    for op in all_ops(graph.operations):
+        directive = op_lx_directive(op)
+        if directive is not None:
+            directed[op.get_name()] = directive
+    return directed
+
+
+def lx_false_reason(directive: Directive) -> str:
+    """The residency reason of a buffer a directive keeps in HBM."""
+    return f"user directive at {directive.source}: lx=False"
+
+
 def op_operand_tags(op: Operation) -> frozenset[str]:
     """The work_div operand tags on ``op``'s buffer."""
     tags: set[str] = set()

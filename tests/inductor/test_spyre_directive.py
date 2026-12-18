@@ -444,3 +444,19 @@ def test_work_div_must_agree_with_a_scope_hint():
             _compile(fn, a)
     finally:
         pnd.reset()
+
+
+@pytest.mark.parametrize("lx", [True, False])
+def test_lx_is_enforced_by_the_plan(lx):
+    a = torch.randn(64, 128, dtype=torch.float16)
+    b = torch.randn(64, 128, dtype=torch.float16)
+
+    def fn(a, b):
+        y = spyre_directive((a + b) * 2, lx=lx)
+        return y + a
+
+    patch = {"lx_planning": True, "allow_all_ops_in_lx_planning": True}
+    with config.patch(patch), _directive_logs() as logs:
+        actual = _compile(fn, a.to("spyre"), b.to("spyre")).cpu()
+    torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+    assert any(f"lx={lx} on" in m and "is met" in m for m in logs), logs

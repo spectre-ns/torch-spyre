@@ -75,7 +75,9 @@ class BufferFacts:
     picks (``-1`` where the buffer has none), ``read_names`` the buffers the op reads
     and ``untiled_bar`` what bars the buffer only while its op is untiled.
     ``in_place_input_clones`` are the graph inputs the op reads pointwise, in the
-    layout it writes, so it may take the slot of an input's clone.
+    layout it writes, so it may take the slot of an input's clone. ``must_reside`` is
+    the ``file:line`` of the ``spyre_directive`` with ``lx=True`` that requires the
+    buffer in LX; a directive with ``lx=False`` is a ``residency_reason``.
     """
 
     tick: int | None = None
@@ -90,6 +92,7 @@ class BufferFacts:
     read_names: tuple[str, ...] = ()
     untiled_bar: str | None = None
     in_place_input_clones: tuple[str, ...] = ()
+    must_reside: str | None = None
 
 
 PairTable = tuple[tuple[int, int], ...]

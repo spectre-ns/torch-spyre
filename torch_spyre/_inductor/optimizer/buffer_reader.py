@@ -58,6 +58,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _extern_kernel_in_live_range,
     _multi_output_extern_kernel_in_live_range,
 )
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad.coarse_tiling import _symbolic_extent_reason
 from torch_spyre._inductor.scratchpad.graph_editor import (
     GraphEditor,
@@ -68,6 +69,11 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     LXRelayoutPlan,
     local_lx_subrange_source,
     prefix_lx_gather_source,
+)
+from torch_spyre._inductor.directives import (
+    Directive,
+    lx_directed_buffers,
+    lx_false_reason,
 )
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.utils import (
@@ -806,6 +812,40 @@ def residency_reasons(
     }
 
 
+def pin_directed_residency(
+    reasons: dict[str, Optional[str]], directed: Mapping[str, Directive]
+) -> None:
+    """Keep each buffer a ``spyre_directive`` sets ``lx=False`` in HBM, by giving it
+    a residency reason, in place. A buffer that already has a reason keeps it. The
+    ``lx=True`` buffers are judged by :func:`require_directed_residency`, and
+    :func:`must_reside` marks them."""
+    for name, directive in directed.items():
+        if directive.lx is False and reasons.get(name, "") is None:
+            reasons[name] = lx_false_reason(directive)
+
+
+def require_directed_residency(
+    reasons: Mapping[str, Optional[str]], directed: Mapping[str, Directive]
+) -> None:
+    """Raise ``Unsupported`` for a buffer a ``spyre_directive`` requires in LX
+    (``lx=True``) that a residency rule bars. Done once, as the facts are read,
+    before any solve: past it no solver is handed a directed buffer a rule
+    bars."""
+    for name, directive in directed.items():
+        reason = reasons.get(name)
+        if directive.lx and reason is not None:
+            raise Unsupported(
+                f"spyre_directive at {directive.source}: lx=True on {name} cannot "
+                f"be met, the buffer may not reside in LX: {reason}"
+            )
+
+
+def must_reside(directed: Mapping[str, Directive], name: str) -> Optional[str]:
+    """The source of the ``spyre_directive`` that requires ``name`` in LX."""
+    directive = directed.get(name)
+    return directive.source if directive is not None and directive.lx else None
+
+
 def placement_in_place_candidates(
     graph: GraphLowering,
     mem_usage: dict,
@@ -908,6 +948,9 @@ def _read_placement_facts(
         lx_relayout_plans=plans,
         decides_lx_relayouts=options.decides_lx_relayouts,
     )
+    directed = lx_directed_buffers(graph)
+    require_directed_residency(reasons, directed)
+    pin_directed_residency(reasons, directed)
     in_place = placement_in_place_candidates(
         graph, mem_usage, uses_by_buffer, reasons, live_ranges
     )
@@ -1002,6 +1045,7 @@ def _read_placement_facts(
             lx_view=lx_views.get(name),
             residency_reason=reasons.get(name),
             in_place_parents=tuple(in_place.get(name, ())),
+            must_reside=must_reside(directed, name),
         )
     facts.buffers.update(input_facts)
     return facts
@@ -1142,7 +1186,18 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
     untiled = reasons(names, ())
     again = [name for name in names if untiled[name] is not None and name in tileable]
     verdicts = {False: untiled, True: {**untiled, **reasons(again, tileable)}}
+    directed = lx_directed_buffers(graph)
+    # The lenient verdict: a rule that bars the buffer even tiled bars it.
+    require_directed_residency(verdicts[True], directed)
+    for verdict in verdicts.values():
+        pin_directed_residency(verdict, directed)
     in_place = joint_in_place_candidates(graph, mem_usage, uses_by_buffer, live_ranges)
+    # A buffer kept in HBM has no slot to hand over or to take.
+    in_hbm = {name for name, d in directed.items() if d.lx is False}
+    in_place = {
+        name: [] if name in in_hbm else [p for p in parents if p not in in_hbm]
+        for name, parents in in_place.items()
+    }
 
     # A planned drain is a new post-solve op that reads the carry storage after the
     # loop, so a graph-output storage must stay live to the graph exit. This is
@@ -1169,6 +1224,7 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
             in_place_parents=tuple(in_place[name]),
             untiled_bar=untiled_residency_bar(name, uses, set(output_names)),
             in_place_input_clones=clone_inputs.get(name, ()),
+            must_reside=must_reside(directed, name),
         )
     if clone_at_graph_boundaries():
         mutated_buffers = mutation_target_names(graph)

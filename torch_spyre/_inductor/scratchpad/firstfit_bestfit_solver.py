@@ -16,6 +16,7 @@ import heapq
 from dataclasses import dataclass, field, replace
 from typing import Optional, Callable
 
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
@@ -93,6 +94,11 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
     first: if a declared parent has already been placed and its address falls within a free gap,
     the child inherits that address.  Buffers that cannot fit within self.limit are evicted
     (address=None).
+
+    A buffer a ``spyre_directive`` requires in LX (``must_reside``) is placed before
+    every other buffer (after the parents it reuses), and one that does not fit
+    raises ``Unsupported`` naming the directive: it is never evicted. With no such
+    buffer the order is the one above.
     """
 
     @classmethod
@@ -227,7 +233,7 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
         ]
         parent_names = {p for b in buffers_filtered for p in b.in_place_parents}
 
-        def _sort_key(b: LifetimeBoundBuffer) -> tuple[float, int]:
+        def _sort_key(b: LifetimeBoundBuffer) -> tuple[bool, float, int]:
             span = b.end_time - b.start_time
             discount = 0.25 * bool(b.in_place_parents) + 0.25 * (b.name in parent_names)
             # A buffer whose first use is a write (not first_use_is_read) also
@@ -236,10 +242,16 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
             # reads, so count that first write as worth 0.5 of an extra use,
             # inflating the denominator to give such buffers a better score.
             uses = len(b.uses) + (0.0 if b.first_use_is_read else 0.5)
-            return (span - discount) / uses, span
+            # The leading flag is False for a directed buffer, so it sorts first;
+            # it is True for every buffer when none is directed, which leaves the
+            # order as the score alone made it.
+            return b.must_reside is None, (span - discount) / uses, span
+
+        def _undirected(b: LifetimeBoundBuffer) -> bool:
+            return b.must_reside is None
 
         buffers_filtered.sort(key=_sort_key)
-        buffers_sorted = _topological_sort(buffers_filtered)
+        buffers_sorted = _topological_sort(buffers_filtered, _undirected)
 
         names_to_addresses: dict[str, int] = {}
         for i, buffer in enumerate(buffers_sorted):
@@ -268,6 +280,14 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
                     buffer.address = round_up_to_alignment(gap.start, self.alignment)
                     names_to_addresses[buffer.name] = buffer.address
 
+        for buffer in buffers:
+            if buffer.must_reside is not None and buffer.address is None:
+                raise Unsupported(
+                    f"spyre_directive at {buffer.must_reside}: lx=True on "
+                    f"{buffer.name} cannot be met, no LX address of "
+                    f"{buffer.size} B is free for the buffer's whole lifetime "
+                    f"(LX is {self.limit} B)"
+                )
         return list(buffers)
 
 

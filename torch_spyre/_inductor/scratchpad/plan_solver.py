@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 import itertools
 import math
 import sympy
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.optimizer.symbols import Sym
 from torch_spyre._inductor.optimizer.tiling import TileSpec
@@ -50,10 +51,12 @@ class InfeasiblePlan(SolveError):
     """Raised when the solve proved that no plan meets the constraints.
 
     A :class:`SolveError` that says why: the model is infeasible, not out of time.
-    Keeping every buffer in HBM is always a legal choice, so the proof never comes
-    from LX capacity: a decision pinned before the solve breaks a rule that holds
-    wherever the data lives. ``scratchpad_planning`` answers it as it answers
-    every ``SolveError``.
+    Keeping every buffer in HBM is always a legal choice, so without a
+    ``spyre_directive`` the proof never comes from LX capacity: a decision pinned
+    before the solve breaks a rule that holds wherever the data lives. A directive
+    with ``lx=True`` takes that choice away, so the buffers it requires in LX may
+    not fit together. ``scratchpad_planning`` answers it as it answers every
+    ``SolveError``.
     """
 
 
@@ -134,6 +137,9 @@ class LifetimeBoundBuffer:
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
+    # The ``spyre_directive`` (``file:line``) that requires the buffer in LX for
+    # its whole lifetime (``lx=True``): every solver places it or fails.
+    must_reside: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Not also asserted non-empty: buffers are sometimes registered before
@@ -158,6 +164,15 @@ class LifetimeBoundBuffer:
             assert end >= self.uses[-1] + 1, (
                 f"buffer {self.name} has lifetime={self.lifetime}, which ends "
                 f"before nominal exclusive end {self.uses[-1] + 1}"
+            )
+
+    def require_residency(self, reason: Optional[str]) -> None:
+        """Raise ``Unsupported`` when the buffer is directed into LX
+        (:attr:`must_reside`) and ``reason`` says it may not reside there."""
+        if self.must_reside is not None and reason is not None:
+            raise Unsupported(
+                f"spyre_directive at {self.must_reside}: lx=True on {self.name} "
+                f"cannot be met, the buffer may not reside in LX: {reason}"
             )
 
     @property
@@ -1133,11 +1148,16 @@ class MemoryPlanSolver(ABC):
         This is the piece a solver that keeps barred buffers in its model (e.g.
         CP-SAT, which pins them non-resident rather than dropping them) needs on
         its own; :meth:`partition` layers the placeable/excluded split on top.
-        Each reason is also written to its buffer's ``spill_reason``.
+        Each reason is also written to its buffer's ``spill_reason``. A buffer with
+        :attr:`LifetimeBoundBuffer.must_reside` that is barred raises
+        ``Unsupported`` instead.
         """
         reasons: dict[str, str] = {}
         for buffer in self.buffers:
             buffer.spill_reason = self.excluded(buffer)
+            # A buffer a ``spyre_directive`` requires in LX is never excluded
+            # quietly: the compile fails, naming the directive.
+            buffer.require_residency(buffer.spill_reason)
             if buffer.spill_reason is not None:
                 reasons[buffer.name] = buffer.spill_reason
         return reasons
