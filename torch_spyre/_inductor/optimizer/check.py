@@ -34,6 +34,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     InputNode,
     OpNode,
     ScatterNode,
+    stick_host_dim,
 )
 from torch_spyre._inductor.optimizer.rules import node_rules, splits_by_rule
 from torch_spyre._inductor.optimizer.steps import (
@@ -376,6 +377,99 @@ def _restickify_where_stick_differs(
     ]
 
 
+def _stick_is_the_directive(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """Each buffer keeps the stick its layout directive pins. A later pass may pad
+    the layout or reorder its other dims, not move the stick."""
+    found = []
+    for node in graph.nodes:
+        directive = node.layout_directive
+        if directive is None:
+            continue
+        pinned = stick_host_dim(directive.layout)
+        if node.stick != pinned:
+            found.append(
+                Violation(
+                    "stick_is_the_directive",
+                    node.name,
+                    f"has its stick on dim {node.stick}; the {directive.source} "
+                    f"pinned dim {pinned}",
+                )
+            )
+    return found
+
+
+def _restickify_serves_its_directive(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """Each restickify the beam's layouts need is served by one step, which writes
+    the stick the directive names."""
+    found = []
+    served: dict[int, str] = {}
+    for step, subject in _steps(graph).items():
+        if not isinstance(step, Restickify) or step.directive is None:
+            continue
+        directive = step.directive
+        if id(directive) in served:
+            found.append(
+                Violation(
+                    "restickify_serves_its_directive",
+                    subject,
+                    f"serves the restickify {served[id(directive)]} serves",
+                )
+            )
+        served[id(directive)] = subject
+        pinned = stick_host_dim(directive.target)
+        written = None if step.layout is None else stick_host_dim(step.layout)
+        if written != pinned:
+            found.append(
+                Violation(
+                    "restickify_serves_its_directive",
+                    subject,
+                    f"writes its stick on dim {written}; the {directive.source} "
+                    f"pinned dim {pinned}",
+                )
+            )
+    # A per-trip copy of a looped read serves its directive as an op: it copies one
+    # trip's box, which the builder reads as a compute node, not a restickify step.
+    for node in graph.nodes:
+        if node.restickify_directive is None:
+            continue
+        directive = node.restickify_directive
+        if id(directive) in served:
+            found.append(
+                Violation(
+                    "restickify_serves_its_directive",
+                    node.name,
+                    f"serves the restickify {served[id(directive)]} serves",
+                )
+            )
+        served[id(directive)] = node.name
+        pinned = stick_host_dim(directive.target)
+        written = None if node.layout is None else stick_host_dim(node.layout)
+        if written != pinned:
+            found.append(
+                Violation(
+                    "restickify_serves_its_directive",
+                    node.name,
+                    f"writes its stick on dim {written}; the {directive.source} "
+                    f"pinned dim {pinned}",
+                )
+            )
+    for directive in graph.restickify_directives:
+        if id(directive) not in served:
+            found.append(
+                Violation(
+                    "restickify_serves_its_directive",
+                    directive.consumer,
+                    f"reads {directive.arg} through a restickify the "
+                    f"{directive.source} planned, and no step serves it",
+                )
+            )
+    return found
+
+
 def _reads_locally(step: Step, view: PerCoreView | None) -> bool:
     """A restickify that slices its read as its resident source is sliced reads
     only its own core's bytes, which is what the cross-frame hazard rules out."""
@@ -520,6 +614,8 @@ ALWAYS: tuple[Check, ...] = (
     _lx_no_overlap,
     _in_place,
     _restickify_where_stick_differs,
+    _stick_is_the_directive,
+    _restickify_serves_its_directive,
     _steps_read_their_input,
     _consumer_reads_the_edge_view,
 )

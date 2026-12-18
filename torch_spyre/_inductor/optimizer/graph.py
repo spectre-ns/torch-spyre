@@ -34,6 +34,7 @@ from torch_spyre._inductor.work_division import Axis
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.optimizer.nodes import OpNode
+    from torch_spyre._inductor.stick_directives import RestickifyDirective
 
 
 @dataclass(eq=False, kw_only=True)
@@ -121,7 +122,8 @@ class SpyreOptimizationGraph:
     reads of each buffer, ``None`` when the graph was built without a read for it.
     ``relayouts`` holds each relayout copy the solve chose, once. The edges it
     serves carry it too, but a copy into a restickify whose output no node reads is
-    on no edge, because that restickify is on none.
+    on no edge, because that restickify is on none. ``restickify_directives`` holds
+    every restickify the beam's layouts need, each to be served by one step.
     """
 
     nodes: list["OpNode"] = field(default_factory=list)
@@ -130,6 +132,7 @@ class SpyreOptimizationGraph:
     cuts: set[int] = field(default_factory=set)
     division_is_fixed: bool = False
     relayouts: list[Relayout] = field(default_factory=list)
+    restickify_directives: tuple["RestickifyDirective", ...] = ()
     solve: SolveFacts | None = None
     _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 

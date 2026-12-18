@@ -40,6 +40,11 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.boundary_clones import validated_drain_plans
+from torch_spyre._inductor.stick_directives import (
+    layout_directive,
+    restickify_directive,
+    restickify_directives,
+)
 from torch_spyre._inductor.optimizer.buffer_reader import read_solve_facts
 from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
 from torch_spyre._inductor.optimizer.division_pairs import read_division_pairs
@@ -245,7 +250,10 @@ class _Build:
         self.solve = solve
         self.menus = menus
         self.span_overflow_menus = span_overflow_menus
-        self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
+        self.graph = SpyreOptimizationGraph(
+            division_is_fixed=division_is_fixed,
+            restickify_directives=tuple(restickify_directives(lowering)),
+        )
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
@@ -325,6 +333,7 @@ class _Build:
             assert isinstance(node, InputNode)
             if name not in graph_inputs:
                 node.resident = False
+            node.layout_directive = layout_directive(buffer)
             node.stick = self._stick(node)
             self.graph.add(node)
             self.node_of[name] = node
@@ -339,7 +348,9 @@ class _Build:
             # The rest of the graph is still planned: the op's output stays in HBM.
             self.unmatched.append((op.get_name(), type(op).__name__))
             node = OpaqueNode.from_ir(op, self.factory)
+        node.restickify_directive = restickify_directive(op)
         node.loop_path = counted_loop_path(op)
+        node.layout_directive = layout_directive(op)
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
             node.core_division = committed_core_division(
@@ -379,6 +390,7 @@ class _Build:
             pinned=True,
             position=depth,
             layout=op.layout,
+            directive=restickify_directive(op),
         )
         self.graph.add_pinned_step(step)
         self.step_of[op.get_name()] = step

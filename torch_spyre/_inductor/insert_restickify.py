@@ -28,6 +28,13 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback, _resize_device_layout
 from .loop_facts import enclosing_loops, is_looped, loop_term
 from .read_copy_elision import ReadCopyElisionRecord
 from .views import tile_step_device_dim
+from .stick_directives import (
+    RestickifyDirective,
+    mark_restickify,
+    record_layout,
+    record_restickify,
+    restickify_directives,
+)
 from .loop_node import OpsView, all_ops, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
@@ -81,6 +88,10 @@ logger = get_inductor_logger("insert_restickify")
 #   op._emit_set_layout             set by insert_post_mutation_restickify; read by codegen
 #   op._read_copy_elision_record    set by propagate_layouts; moved/updated by insert_restickify_on_node_inputs
 #   tensor_box.layouts        set by stickify (graph inputs); consumed+deleted by finalize_layouts
+#   op._layout_directive      set by finalize_layouts (the beam's layout); read by the
+#                             optimization graph builder (stick_directives)
+#   op._restickify_directive  set on each restickify op finalize_layouts planned; read
+#                             by the optimization graph builder (stick_directives)
 
 
 @dataclass
@@ -89,6 +100,8 @@ class RestickifyArgInfo:
     dep_index: sympy.Expr | None
     occurrence: int
     target_layout: FixedTiledLayout
+    # The beam decision this restickify serves; None for one a later pass plans.
+    directive: RestickifyDirective | None = None
 
 
 def _restickify_dep_index(
@@ -230,14 +243,20 @@ def _record_restickify(
     occurrence as a tiebreaker for same-index loads.
 
     restickify_plan is the deferred execution queue: entries are recorded here during
-    finalize_layouts and executed later by insert_restickify.
+    finalize_layouts and executed later by insert_restickify. Each entry is also a
+    beam decision, recorded as a RestickifyDirective.
     """
+    directive = record_restickify(
+        V.graph,
+        RestickifyDirective(op.get_name(), dep_name, occurrence, target_layout),
+    )
     restickify_plan[op.get_name()].append(
         RestickifyArgInfo(
             arg_name=dep_name,
             dep_index=dep_index,
             occurrence=occurrence,
             target_layout=target_layout,
+            directive=directive,
         )
     )
 
@@ -319,6 +338,7 @@ def _create_restickify_node(
     restick_buff.origins = OrderedSet([restick_fx_node])
     graph_lowering.env[restick_fx_node] = restick_tb
     restick_buff.layout = restick_arg_info.target_layout
+    mark_restickify(restick_buff, restick_arg_info.directive)
     return arg_name, restick_buff
 
 
@@ -526,6 +546,8 @@ def _create_per_trip_restickify_node(
             list(piece.size),
         ),
     )
+    # The beam decision this per-trip copy serves, as for a whole-buffer one.
+    mark_restickify(copy, restick_arg_info.directive)
     return copy
 
 
@@ -706,9 +728,11 @@ def finalize_layouts(graph: GraphLowering) -> None:
             )
             stl = input_buf.committed_stl
             input_buf.layout = _fixed_tiled(input_buf.layout, stl)
+            record_layout(input_buf, input_buf.layout)
             del tensor_box.layouts
 
     plan: defaultdict[str, list[RestickifyArgInfo]] = defaultdict(list)
+    restickify_directives(V.graph).clear()
 
     for op in operations:
         cost_fn = getattr(op, "restick_cost_fn", None)
@@ -724,6 +748,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
         if op_layouts and not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             stl = committed if cost_fn else op_layouts[0]
             op.layout = _fixed_tiled(op.layout, cast(SpyreTensorLayout, stl))
+            record_layout(op, op.layout)
             # Tiled-reduction scratch: propagate the reduction op's device
             # layout to accum_full so fill, combine, and copy all agree on
             # the device coordinate system.
