@@ -537,6 +537,40 @@ LX`: both hold only while the op is untiled. The buffer carries the reason as
 `untiled_bar` instead, and the CP-SAT solve keeps it out of LX unless it tiles
 the op.
 
+### Directive residency (`spyre_directive`)
+
+`spyre_directive(t, lx=...)` reaches the planner as a residency fact on the buffer
+that holds `t` (a graph input's directive sits on the input). It is read with the
+other facts in `optimizer/buffer_reader.py`, so every solver sees it the same way.
+
+- `lx=False` is a residency reason ("user directive at file:line: lx=False"). The
+  buffer is pinned out of LX like any barred buffer, and it is neither an in-place
+  parent nor a child. A buffer that already has a reason keeps that reason.
+- `lx=True` sets `must_reside` on the buffer. The facts are read first: a buffer a
+  residency rule bars (with the verdict that lifts the untiled bars where the op's
+  menu tiles it), or that is larger than LX, raises `Unsupported` naming the
+  directive and the rule, before any solve. Every planner then holds the buffer in
+  LX as a hard rule, with no score penalty: CP-SAT, joint and placement-only, fixes
+  its `in_buffer` literal to 1; first-fit and best-fit (the first-fit fallback
+  too) place it before the other buffers and raise `Unsupported` naming the
+  directive when it does not fit; both annealers start with it in LX and take no
+  move that leaves it in HBM, and raise `InfeasiblePlan` when the start state
+  cannot hold it. A solve with no room for the directed buffers is infeasible, and
+  the compile fails.
+- A graph input is copied into LX by its boundary clone, which the consumers read.
+  `lx=True` requires that clone, so the clone's rules apply (the input must be
+  read more than once, in full, by consumers whose divisions can read the copy).
+  `lx=False` makes no clone.
+- On the optimization graph, `OpNode.lx_directive` carries the directive and
+  the plan check rejects a resident buffer set `lx=False`.
+
+`check_spyre_directives` runs after the last pass that changes LX allocations and
+is the backstop for `lx=True`: it raises `Unsupported` naming the directive, with
+the planner's spill reason where it has one, for a buffer the plan left in HBM.
+The LX pinning debug log lists each buffer a directive requires in LX or keeps in
+HBM. See [Directing the planner with
+`spyre_directive`](../user_guide/spyre_directive.md).
+
 ### Prefix demotion contract
 
 If preparation rejects a prefix gather, scheduling retries after clearing the

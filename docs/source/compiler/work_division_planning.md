@@ -771,6 +771,25 @@ may be kept out of LX. Ops in the hint scope that have none of the hinted
 dimensions are not pinned.
 :::
 
+## Directive work-division (`spyre_directive`)
+
+`spyre_directive(t, work_div={operand: (axis, split)})` names the split of the op
+that writes `t` through an axis of a tensor the op reads, so no named dimensions
+are needed. It resolves once per graph: `host_coordinates` of the op's read of
+the operand (directly, or through restickify copies) gives the loop variable that
+indexes the axis, and the split applies to that variable. `resolved_work_div`
+merges it with the op's `spyre_hint` scopes, which must agree where both name a
+variable.
+
+A directive is applied more strictly than a hint. A split that would exceed
+`SENCORES` raises `Unsupported` instead of being skipped, and the op is pinned
+like a hinted one (`DivisionPins.reason` reads "user directive at file:line"), so
+the joint solver cannot re-slice it. After the last pass that changes LX
+allocations, `check_spyre_directives` compares the committed ownership of the op
+with the resolved splits and raises `Unsupported`, naming the directive, when
+they differ. See [Directing the planner with
+`spyre_directive`](../user_guide/spyre_directive.md).
+
 ## Limitations and Future Work
 
 **Current limitations:**

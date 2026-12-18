@@ -813,8 +813,12 @@ Environment Variables
      - Maximum number of buckets, ``max / granularity``, a declared dimension
        may have (default ``256``)
    * - ``SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS``
-     - Ignore ``spyre_hint(work_div={...})`` work-division hints and use
-       the automatic work-distribution planner (default ``0``)
+     - Ignore ``spyre_hint(work_div={...})`` work-division hints and the
+       ``work_div`` key of every ``spyre_directive``, and use the automatic
+       work-distribution planner (default ``0``)
+   * - ``SPYRE_INDUCTOR_IGNORE_LX_DIRECTIVES``
+     - Drop the ``lx=`` key of every ``spyre_directive``; the planner decides
+       residency (default ``0``). See :doc:`/user_guide/spyre_directive`
    * - ``SPYRE_INDUCTOR_IGNORE_SPAN_OVERFLOW_HINTS``
      - Ignore the compiler-generated span-overflow coarse-tiling hints.
        Defaults to ``1`` (disabled/opt-in): set to ``0`` to enable

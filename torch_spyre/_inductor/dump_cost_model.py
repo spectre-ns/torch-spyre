@@ -120,6 +120,28 @@ def _record_last_io(feats: list) -> None:
     }
 
 
+def _directive_lines(operations: Sequence) -> str:
+    """One line per buffer a ``spyre_directive`` pins: its residency and the splits
+    its work_div resolved to, with the directive's source line. Empty without one."""
+    from torch._inductor.virtualized import V
+
+    from .directives import op_directive
+
+    resolved = getattr(V.graph, "_spyre_directive_splits", {})
+    lines = []
+    for op in all_ops(operations):
+        directive = op_directive(op)
+        if directive is None:
+            continue
+        splits = resolved.get(directive.ident)
+        shown = {str(s): n for s, n in splits.items()} if splits else None
+        lines.append(
+            f"[SPYRE_DUMP_COST] {op.get_name()}: pinned by the spyre_directive at "
+            f"{directive.source}: lx={directive.lx}, work_div={shown}\n"
+        )
+    return "".join(lines)
+
+
 def dump_cost_model(operations: Sequence) -> None:
     """Print per-op cost features + predicted latency; no-op unless SPYRE_DUMP_COST.
 
@@ -140,6 +162,6 @@ def dump_cost_model(operations: Sequence) -> None:
         )
         _record_last_io(feats)
         bar = banner("Cost model features + prediction (after pre-scheduling)")
-        emit(f"{bar}\n{explain(feats)}\n")
+        emit(f"{bar}\n{explain(feats)}\n{_directive_lines(operations)}")
     except Exception as exc:  # noqa: BLE001 - instrumentation must not raise
         emit(f"[SPYRE_DUMP_COST] failed: {exc!r}")

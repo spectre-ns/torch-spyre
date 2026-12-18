@@ -24,6 +24,7 @@ from torch._inductor.graph import GraphLowering
 from torch_spyre._inductor.pass_utils import (
     op_short_name,
 )
+from torch_spyre._inductor.directives import lx_directed_buffers
 from torch_spyre._inductor.work_division import (
     divide_deferred_ops,
 )
@@ -476,6 +477,8 @@ class ScratchpadAllocator:
             self._read_back(graph, allocation, accepted_lx_relayouts)
         self._apply_allocation(graph, allocation, accepted_lx_relayouts)
         reasons = self._get_spill_reasons(graph, allocation)
+        # check_spyre_directives names why the plan left a directed buffer out.
+        graph.__dict__["_spyre_spill_reasons"] = reasons
         self._log_plan(graph, allocation)
         self._log_lx_pinning(graph, reasons)
         self._run_passes(self.post_optimization_passes, graph)
@@ -846,6 +849,13 @@ class ScratchpadAllocator:
                 op.name,
                 self._get_op_name(op),
                 reason,
+            )
+        for name, directive in lx_directed_buffers(graph).items():
+            logger.debug(
+                "lx_pinning: %s is %s by the spyre_directive at %s",
+                name,
+                "required in LX" if directive.lx else "kept in HBM",
+                directive.source,
             )
 
 

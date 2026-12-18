@@ -571,6 +571,12 @@ def _check_work_div(
     logger.info("%s: work_div on %s is met: %s", where, op.get_name(), expected)
 
 
+def _why(graph: GraphLowering, name: str) -> str:
+    """`` (reason)``: why the planner spilled ``name``, when it said."""
+    reason = getattr(graph, "_spyre_spill_reasons", {}).get(name)
+    return f" ({reason})" if reason else ""
+
+
 def _check_input_lx(
     graph: GraphLowering, name: str, directive: Directive, where: str
 ) -> None:
@@ -589,7 +595,7 @@ def _check_input_lx(
     if resident != directive.lx:
         raise Unsupported(
             f"{where}: lx={directive.lx} on graph input {name} is not met: the plan "
-            f"kept it in {'LX' if resident else 'HBM'}"
+            f"kept it in {'LX' if resident else 'HBM'}{_why(graph, name)}"
         )
     logger.info("%s: lx=%s on graph input %s is met", where, directive.lx, name)
 
@@ -632,6 +638,6 @@ def check_spyre_directives(graph: GraphLowering) -> None:
         if resident != directive.lx:
             raise Unsupported(
                 f"{where}: lx={directive.lx} on {name} is not met: the plan put "
-                f"it in {'LX' if resident else 'HBM'}"
+                f"it in {'LX' if resident else 'HBM'}{_why(graph, name)}"
             )
         logger.info("%s: lx=%s on %s is met", where, directive.lx, name)

@@ -13,6 +13,7 @@ debugging, and worked examples.
    supported_operations
    tensors_and_layouts
    dynamic_shapes
+   spyre_directive
    profiling/index
    debugging/index
    examples/index

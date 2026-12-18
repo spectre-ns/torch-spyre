@@ -19,10 +19,12 @@ import contextlib
 import logging
 import logging.handlers
 import operator
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
+from torch._inductor.virtualized import V
 from torch.fx.experimental.proxy_tensor import make_fx
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
@@ -36,6 +38,8 @@ from torch_spyre._inductor.directives import (
     node_directive,
     place_spyre_directives,
 )
+from torch_spyre._inductor.directives import _why
+from torch_spyre._inductor.dump_cost_model import _directive_lines
 from torch_spyre._inductor.errors import Unsupported
 
 from utils_inductor import expects_raise
@@ -487,3 +491,29 @@ def test_lx_on_a_graph_input(lx):
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got.cpu().float(), want, atol=0.1, rtol=1e-2)
     assert any(f"lx={lx} on graph input" in m and "is met" in m for m in logs), logs
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics.
+# ---------------------------------------------------------------------------
+
+
+def test_a_spill_reason_is_named_in_the_unmet_message():
+    graph = SimpleNamespace(_spyre_spill_reasons={"buf0": "mutation target"})
+    assert _why(graph, "buf0") == " (mutation target)"
+    assert _why(graph, "buf1") == ""
+    assert _why(SimpleNamespace(), "buf0") == ""
+
+
+def test_the_cost_dump_lists_each_pinned_buffer_with_its_source():
+    fx_graph = torch.fx.Graph()
+    node = fx_graph.placeholder("x")
+    node.meta["custom"] = {DIRECTIVE_KEY: Directive("d0", "f.py:3", lx=True)}
+    op = SimpleNamespace(origin_node=node, get_name=lambda: "buf0")
+    plain = SimpleNamespace(origin_node=None, get_name=lambda: "buf1")
+    with V.set_graph_handler(SimpleNamespace(_spyre_directive_splits={})):
+        text = _directive_lines([op, plain])
+    assert text == (
+        "[SPYRE_DUMP_COST] buf0: pinned by the spyre_directive at f.py:3: "
+        "lx=True, work_div=None\n"
+    )
