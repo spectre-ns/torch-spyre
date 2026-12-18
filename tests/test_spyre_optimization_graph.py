@@ -65,6 +65,7 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision
+from torch_spyre._inductor.optimizer.solve_facts import BufferFacts, SolveFacts
 from torch_spyre._inductor.optimizer.hardware import (
     HARDWARE,
     NODE_CLASSES,
@@ -1032,3 +1033,61 @@ def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_op
     assert committed_core_division(op, axes, {"add"}, True) is None
     # Under co-optimization the solve decides it, whatever is committed.
     assert committed_core_division(op, axes, set(), False) is None
+
+
+def _input_node(name: str = "arg0") -> InputNode:
+    return InputNode(name=name, layout=None, out=OutPort())
+
+
+def test_an_empty_graph_is_not_under_constrained():
+    assert not SpyreOptimizationGraph().under_constrained
+
+
+def test_a_node_with_residency_undecided_leaves_the_graph_under_constrained():
+    graph = SpyreOptimizationGraph()
+    node = graph.add(_input_node())
+    assert graph.under_constrained
+    node.resident = False
+    assert not graph.under_constrained
+
+
+def test_a_resident_node_needs_its_offset():
+    graph = SpyreOptimizationGraph()
+    node = graph.add(_input_node())
+    node.resident = True
+    assert graph.under_constrained
+    node.offset = 0
+    assert not graph.under_constrained
+
+
+def test_a_step_with_its_division_left_to_the_solve_is_open():
+    graph = SpyreOptimizationGraph()
+    step = graph.add_pinned_step(
+        Restickify(name="r", pinned=True, resident=False, core_division=None)
+    )
+    assert graph.under_constrained
+    step.core_division = CoreDivision()
+    assert not graph.under_constrained
+
+
+def test_a_fully_pinned_graph_is_not_under_constrained():
+    graph = SpyreOptimizationGraph()
+    graph.add(_input_node("a")).resident = False
+    placed = graph.add(_input_node("b"))
+    placed.resident, placed.offset = True, 128
+    graph.add_pinned_step(
+        Restickify(name="r", pinned=True, resident=False, core_division=CoreDivision())
+    )
+    assert not graph.under_constrained
+
+
+def test_a_buffer_with_no_use_is_not_the_solves_to_place():
+    graph = SpyreOptimizationGraph()
+    graph.add(_input_node("used")).resident = False
+    graph.add(_input_node("unused"))
+    graph.solve = SolveFacts(
+        buffers={"used": BufferFacts(uses=(0,)), "unused": BufferFacts()}
+    )
+    assert not graph.under_constrained
+    graph.solve.buffers["unused"] = BufferFacts(uses=(1,))
+    assert graph.under_constrained

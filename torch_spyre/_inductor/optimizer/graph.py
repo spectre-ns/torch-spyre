@@ -147,6 +147,32 @@ class SpyreOptimizationGraph:
         bisect.insort(self.data_edges, edge, key=self._consumer_order)
         return edge
 
+    @property
+    def under_constrained(self) -> bool:
+        """Whether a decision the plan needs is still open, so a solve has work to do.
+
+        An entry the plan places is open while its residency is undecided, while it
+        is resident with no offset, or while its work division is left to the solve.
+        With ``solve`` facts the entries are the ones the solve is handed a buffer
+        for (a buffer with no use is never placed); without them, every one. A graph
+        with every such decision made, by the builder or by a plan read onto it,
+        needs no solve.
+        """
+        planned = None if self.solve is None else self.solve.buffers
+        for entry in self.order:
+            if planned is not None:
+                facts = planned.get(entry.name or "")
+                if facts is None or not facts.uses:
+                    continue
+            if entry.resident is None:
+                return True
+            if entry.resident and entry.offset is None:
+                return True
+            # Compute nodes and restickifies carry a division; ``None`` leaves it open.
+            if hasattr(entry, "core_division") and entry.core_division is None:
+                return True
+        return False
+
     def step(self, entry: "OpNode | Step") -> int:
         """The entry's position in program order."""
         return self._steps[entry]
