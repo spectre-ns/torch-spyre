@@ -507,6 +507,24 @@ def test_gather_node_binds_table_and_index(ir, factory):
     assert axis_dims(node.index) == {"d0": 0}
 
 
+def test_a_fused_gather_of_two_tables_gives_each_read_a_port(ir, factory):
+    # x[i] + y[i] as one op. Main planned every read of a fused gather, so the graph
+    # must too, not refuse it: the second table gets a port of its own. (A compile no
+    # longer fuses two embeddings, since each gather's index gets its own copy.)
+    _, load_a = ir.input_buffer("a", [100, 128])
+    _, load_b = ir.input_buffer("b", [100, 128])
+    _, load_index = ir.input_buffer("idx", [4], torch.int32)
+
+    def inner_fn(i):
+        row = ops.indirect_indexing(load_index([i[0]]), 100)
+        return load_a([row, i[1]]) + load_b([row, i[1]])
+
+    node = factory.make(ir.pointwise("gather", [4, 128], inner_fn))
+    assert node_names(node.in_ports()) == ["table", "index", "read0"]
+    assert {node.table.source, node.more[0].source} == {"a", "b"}
+    assert node.index.source == "idx"
+
+
 def test_scatter_node_binds_dest_index_and_values(ir, factory):
     node = factory.make(make_scatter_op(ir))
     assert node_names(node.in_ports()) == ["dest", "index", "values"]

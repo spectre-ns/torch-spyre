@@ -479,10 +479,30 @@ def _derived(
         return error
 
 
-def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
-    if len(deps) != 1:
-        raise Unsupported(f"{op.get_name()}: expected one {what}, got {len(deps)}")
-    return deps[0]
+def _first(
+    deps: list[MemoryDep], op: ComputedBuffer
+) -> tuple[MemoryDep, list[MemoryDep]]:
+    """The read that names an operand, and any further reads of the same kind. A
+    fused gather can read several tables (``x[i] + y[i]``); the rest still get ports,
+    so each is an edge, as main planned every read. With no such read no node class
+    represents the op: the builder plans it as opaque."""
+    if not deps:
+        from torch_spyre._inductor.optimizer.hardware import UnsupportedOp
+
+        raise UnsupportedOp(op)
+    return deps[0], deps[1:]
+
+
+def _more_ports(
+    extra: list[MemoryDep],
+    first_operand: int,
+    op: ComputedBuffer,
+    axes: dict[sympy.Symbol, Axis],
+) -> tuple["InPort", ...]:
+    return tuple(
+        _in_port(f"read{i}", first_operand + i, dep, op, axes)
+        for i, dep in enumerate(extra)
+    )
 
 
 # A source-compatible division can use fewer cores than the staged path.  The
@@ -841,6 +861,8 @@ class GatherNode(ComputeNode):
     )
     table: InPort
     index: InPort
+    # Further reads of a fused gather (a second table, an index read twice).
+    more: tuple[InPort, ...] = ()
     # The iteration vars the table's data dims and a partial index stick's entry dim
     # walk, or the ``Unsupported`` that deriving them raised.
     shared_data_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
@@ -865,11 +887,16 @@ class GatherNode(ComputeNode):
             # directly. ``take`` wraps negative indices first, so the index is the
             # read that is not the table.
             index_names = frozenset(d.name for d in reads if not d.is_indirect())
-        table = _single([d for d in reads if d.is_indirect()], "gather table", op)
-        index = _single([d for d in reads if d.name in index_names], "index", op)
+        table, more_tables = _first([d for d in reads if d.is_indirect()], op)
+        index, more_indices = _first([d for d in reads if d.name in index_names], op)
+        seen = {(table.name, table.index), (index.name, index.index)}
+        extra = [
+            d for d in (*more_tables, *more_indices) if (d.name, d.index) not in seen
+        ]
         return {
             "table": _in_port("table", 0, table, op, axes),
             "index": _in_port("index", 1, index, op, axes),
+            "more": _more_ports(extra, 2, op, axes),
             "shared_data_syms": _derived(shared_indirect_data_syms, op),
             "partial_entry_syms": _derived(partial_index_entry_syms, op),
         }
@@ -885,6 +912,8 @@ class ScatterNode(ComputeNode):
     dest: InPort
     index: InPort
     values: InPort | None  # None: the scatter stores a constant
+    # Further reads of a fused scatter.
+    more: tuple[InPort, ...] = ()
     # As for a gather, for the destination's data dims.
     shared_data_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
     partial_entry_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
@@ -917,11 +946,12 @@ class ScatterNode(ComputeNode):
             # the read the value function does not make.
             value_names = {dep.name for dep in op.data.get_reads()}
             index_names = frozenset(d.name for d in reads if d.name not in value_names)
-        index = _single([d for d in reads if d.name in index_names], "index", op)
+        index, more_indices = _first([d for d in reads if d.name in index_names], op)
         # ``scatter_(dim, index, value)`` stores a constant and reads only its index.
         value_reads = [d for d in reads if d.name not in index_names]
-        values = _single(value_reads, "values", op) if value_reads else None
+        values, more_values = _first(value_reads, op) if value_reads else (None, [])
         return {
+            "more": _more_ports([*more_indices, *more_values], 3, op, axes),
             "dest": _destination_port("dest", 0, op, axes),
             "index": _in_port("index", 1, index, op, axes),
             "values": None
