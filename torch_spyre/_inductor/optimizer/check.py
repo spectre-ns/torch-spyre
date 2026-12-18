@@ -407,10 +407,15 @@ def _restickify_serves_its_directive(
     the stick the directive names."""
     found = []
     served: dict[int, str] = {}
+    beam = {id(directive) for directive in graph.restickify_directives}
     for step, subject in _steps(graph).items():
         if not isinstance(step, Restickify) or step.directive is None:
             continue
         directive = step.directive
+        if id(directive) not in beam:
+            # A restickify a later pass inserted for its own reasons; the beam's
+            # graph holds no directive for it (``_no_unplanned_ops``).
+            continue
         if id(directive) in served:
             found.append(
                 Violation(
@@ -437,6 +442,8 @@ def _restickify_serves_its_directive(
         if node.restickify_directive is None:
             continue
         directive = node.restickify_directive
+        if id(directive) not in beam:
+            continue
         if id(directive) in served:
             found.append(
                 Violation(
@@ -468,6 +475,23 @@ def _restickify_serves_its_directive(
                 )
             )
     return found
+
+
+def _no_unplanned_ops(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """Each restickify a pass inserted carries a directive that says why. The
+    restickifies the user wrote (``torch.ops.spyre.restickify`` in the program) and
+    the copies other passes make (a drain, an element-arrangement shuffle) are not
+    inserted by the restickify passes, so they are out of scope."""
+    return [
+        Violation(
+            "no_unplanned_ops",
+            name,
+            "is a restickify a pass inserted, and no directive explains it",
+        )
+        for name in graph.unplanned_ops
+    ]
 
 
 def _reads_locally(step: Step, view: PerCoreView | None) -> bool:
@@ -616,6 +640,7 @@ ALWAYS: tuple[Check, ...] = (
     _restickify_where_stick_differs,
     _stick_is_the_directive,
     _restickify_serves_its_directive,
+    _no_unplanned_ops,
     _steps_read_their_input,
     _consumer_reads_the_edge_view,
 )

@@ -132,7 +132,7 @@ _SPYRE_METADATA_ATTRS = (
     "work_div_loop_info",
     "iteration_space_ownership",
     "loop_member",
-    "_restickify_plan",
+    "_post_mutation_restickify",
     "_input_layout_overrides",
     "_emit_set_layout",
     # Links a tiled reduction op to its accumulation buffer; set by

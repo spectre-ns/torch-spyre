@@ -141,6 +141,7 @@ def test_always_names_one_function_per_always_on_rule():
         "restickify_where_stick_differs",
         "stick_is_the_directive",
         "restickify_serves_its_directive",
+        "no_unplanned_ops",
         "steps_read_their_input",
         "consumer_reads_the_edge_view",
     ]
@@ -417,6 +418,49 @@ def test_restickify_serves_its_directive_rejects_a_directive_no_step_serves():
     assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
         ("restickify_serves_its_directive", "n1")
     ]
+
+
+def test_restickify_serves_its_directive_leaves_a_later_pass_directive_alone():
+    graph, step = directed()
+    graph.restickify_directives = ()
+    step.layout = tiled_layout([4, 128])
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_no_unplanned_ops_accepts_a_graph_with_none():
+    graph, _ = directed()
+    assert graph.unplanned_ops == ()
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_no_unplanned_ops_rejects_an_inserted_restickify_with_no_directive():
+    graph, _ = directed()
+    graph.unplanned_ops = ("op7",)
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("no_unplanned_ops", "op7")
+    ]
+
+
+def test_a_restickify_op_is_inserted_when_its_origin_says_so():
+    from torch_spyre._inductor.stick_directives import (
+        INSERTED_RESTICKIFY_META,
+        is_inserted_restickify,
+    )
+
+    graph = torch.fx.Graph()
+    user, inserted = graph.placeholder("a"), graph.placeholder("b")
+    inserted.meta[INSERTED_RESTICKIFY_META] = True
+
+    class Op:
+        def __init__(self, *origins):
+            self.origins = origins
+
+        def get_origins(self):
+            return self.origins
+
+    assert is_inserted_restickify(Op(inserted))
+    assert not is_inserted_restickify(Op(user))
+    assert not is_inserted_restickify(Op())
 
 
 def test_a_restickify_may_not_read_a_core_sliced_resident_source():

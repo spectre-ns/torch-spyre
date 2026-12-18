@@ -52,8 +52,8 @@ from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
     insert_restickify_on_node_inputs,
-    RestickifyArgInfo,
 )
+from .stick_directives import INDIRECT_ACCESS, RestickifyDirective
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_node import all_ops, flat_view
@@ -106,11 +106,12 @@ def _insert_relayout_copy(
     insert_restickify_on_node_inputs(
         consumer_op,
         [
-            RestickifyArgInfo(
-                arg_name=arg_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=required_layout,
+            RestickifyDirective(
+                consumer_name,
+                arg_name,
+                0,
+                required_layout,
+                source=INDIRECT_ACCESS,
             )
         ],
         operations,

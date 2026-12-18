@@ -40,7 +40,9 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.boundary_clones import validated_drain_plans
+from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
 from torch_spyre._inductor.stick_directives import (
+    is_inserted_restickify,
     layout_directive,
     restickify_directive,
     restickify_directives,
@@ -255,6 +257,16 @@ class _Build:
             restickify_directives=tuple(restickify_directives(lowering)),
         )
         self.leaf_ops = list(all_ops(lowering.operations))
+        # A tiling's drain copies a tile into its full buffer. It keeps the tiled op's
+        # origins, so the drain of a restickify carries its mark, but restickifies
+        # nothing.
+        self.graph.unplanned_ops = tuple(
+            op.get_name()
+            for op in self.leaf_ops
+            if is_inserted_restickify(op)
+            and restickify_directive(op) is None
+            and getattr(op, CUT_COPY_OF_ATTR, None) is None
+        )
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
         # A loop carry's storage is written again by its update, so it is a node of

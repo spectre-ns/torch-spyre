@@ -124,6 +124,8 @@ class SpyreOptimizationGraph:
     serves carry it too, but a copy into a restickify whose output no node reads is
     on no edge, because that restickify is on none. ``restickify_directives`` holds
     every restickify the beam's layouts need, each to be served by one step.
+    ``unplanned_ops`` names the restickifies a pass inserted that no directive
+    explains.
     """
 
     nodes: list["OpNode"] = field(default_factory=list)
@@ -133,6 +135,7 @@ class SpyreOptimizationGraph:
     division_is_fixed: bool = False
     relayouts: list[Relayout] = field(default_factory=list)
     restickify_directives: tuple["RestickifyDirective", ...] = ()
+    unplanned_ops: tuple[str, ...] = ()
     solve: SolveFacts | None = None
     _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 
