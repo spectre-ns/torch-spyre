@@ -216,16 +216,34 @@ def op_lx_directive(op: Operation) -> Optional[Directive]:
 
 
 def lx_directed_buffers(graph: GraphLowering) -> dict[str, Directive]:
-    """Each op's buffer name to its directive, for the ops whose directive names
-    a residency (``lx=True`` or ``lx=False``), in program order."""
+    """Each buffer's name to its directive, for the graph inputs and ops whose
+    directive names a residency (``lx=True`` or ``lx=False``), inputs first."""
     from .loop_node import all_ops
 
     directed = {}
+    for name, given in graph_input_directives(graph).items():
+        if given.lx is not None:
+            directed[name] = given
     for op in all_ops(graph.operations):
         directive = op_lx_directive(op)
         if directive is not None:
             directed[op.get_name()] = directive
     return directed
+
+
+def graph_input_directives(graph: GraphLowering) -> dict[str, Directive]:
+    """Each graph input's name to the directive on it."""
+    module = getattr(graph, "module", None)
+    if module is None:
+        return {}
+    names = set(graph.graph_input_names)
+    return {
+        str(node.target): directive
+        for node in module.graph.nodes  # type: ignore[union-attr]
+        if node.op == "placeholder"
+        and str(node.target) in names
+        and (directive := node_directive(node)) is not None
+    }
 
 
 def lx_false_reason(directive: Directive) -> str:
@@ -329,17 +347,23 @@ def fold_spyre_directives(graph: torch.fx.Graph) -> None:
             x = _marker_args(x)[0]
         source = _source(node)
         if x.op == "placeholder":
-            # An input is already in HBM: lx=False is met as it stands.
-            # TODO: lx=True and work_div on a graph input name the copy that
-            # takes it into LX (LX allocator 10r-4).
-            directive = _drop_opted_out(Directive(node.name, source, lx))
-            if (directive is not None and directive.lx) or (
-                operands and not config.ignore_work_division_hints
-            ):
+            if operands and not config.ignore_work_division_hints:
+                # TODO: a work_div on a graph input would name the copy that
+                # divides it; only lx is supported there.
                 raise Unsupported(
-                    f"spyre_directive at {source}: {x.name} is a graph input; "
-                    "lx=True and work_div on a graph input are not supported "
-                    "yet. Put the directive on a value computed from it"
+                    f"spyre_directive at {source}: {x.name} is a graph input, "
+                    "which no op writes: work_div is not supported on it. Put "
+                    "the directive on a value computed from it"
+                )
+            # The AOT trace does not carry meta onto a placeholder, so the
+            # directive rides on the marker; place_spyre_directives moves it.
+            directive = _drop_opted_out(Directive(node.name, source, lx))
+            if directive is not None:
+                old = node_directive(node)
+                _set_custom(
+                    node,
+                    DIRECTIVE_KEY,
+                    directive if old is None else _merge(old, directive),
                 )
             continue
         if _is_view_value(x):
@@ -443,8 +467,30 @@ def place_spyre_directives(graph: torch.fx.Graph) -> None:
         )
     for node in list(graph.nodes):
         if _is_marker(node):
-            # Folded already: it was kept only to key the graph cache.
-            node.replace_all_uses_with(_marker_args(node)[0])
+            # Folded already: it was kept only to key the graph cache. A marker
+            # on a graph input hands its directive to the placeholder first.
+            value = _marker_args(node)[0]
+            directive = node_directive(node)
+            if directive is not None:
+                if value.op != "placeholder":
+                    raise Unsupported(
+                        f"spyre_directive at {directive.source}: cannot find the "
+                        "graph input the directive names"
+                    )
+                held = node_directive(value)
+                directive = dataclasses.replace(directive, placed=True)
+                _set_custom(
+                    value,
+                    DIRECTIVE_KEY,
+                    directive if held is None else _merge(held, directive),
+                )
+                logger.info(
+                    "spyre_directive at %s: on graph input %s (lx=%s)",
+                    directive.source,
+                    value.name,
+                    directive.lx,
+                )
+            node.replace_all_uses_with(value)
             graph.erase_node(node)
     input_names = [n.target for n in graph.nodes if n.op == "placeholder"]
     groups: dict[str, list[torch.fx.Node]] = {}
@@ -525,6 +571,29 @@ def _check_work_div(
     logger.info("%s: work_div on %s is met: %s", where, op.get_name(), expected)
 
 
+def _check_input_lx(
+    graph: GraphLowering, name: str, directive: Directive, where: str
+) -> None:
+    """A graph input is in LX when the plan copied it there (the copy the
+    consumers read, ``graph._spyre_input_copies``); otherwise it is in HBM."""
+    if directive.lx is None:
+        return
+    if directive.lx and not config.lx_planning:
+        raise Unsupported(
+            f"{where}: lx=True on graph input {name} needs LX planning (LX_PLANNING=1)"
+        )
+    from .scratchpad.lx_context_switching import _is_lx_resident
+
+    copy = getattr(graph, "_spyre_input_copies", {}).get(name)
+    resident = copy is not None and _is_lx_resident(graph, copy)
+    if resident != directive.lx:
+        raise Unsupported(
+            f"{where}: lx={directive.lx} on graph input {name} is not met: the plan "
+            f"kept it in {'LX' if resident else 'HBM'}"
+        )
+    logger.info("%s: lx=%s on graph input %s is met", where, directive.lx, name)
+
+
 def check_spyre_directives(graph: GraphLowering) -> None:
     """Raise ``Unsupported`` for a directive the final plan does not meet."""
     expected = graph_directives(graph)
@@ -538,9 +607,13 @@ def check_spyre_directives(graph: GraphLowering) -> None:
         directive = op_directive(op)
         if directive is not None and directive.ident not in found:
             found[directive.ident] = op
+    inputs = {d.ident: name for name, d in graph_input_directives(graph).items()}
     for ident, directive in expected.items():
         op = found.get(ident)
         where = f"spyre_directive at {directive.source}"
+        if ident in inputs:
+            _check_input_lx(graph, inputs[ident], directive, where)
+            continue
         if op is None:
             raise Unsupported(
                 f"{where}: no op writes the value any more (a pass replaced the "

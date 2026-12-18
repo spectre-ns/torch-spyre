@@ -812,6 +812,16 @@ def residency_reasons(
     }
 
 
+def directed_reason(
+    reason: Optional[str], directive: Optional[Directive]
+) -> Optional[str]:
+    """``reason``, or, for a buffer a ``spyre_directive`` sets ``lx=False`` that
+    has none, the directive's. A buffer that already has a reason keeps it."""
+    if reason is None and directive is not None and directive.lx is False:
+        return lx_false_reason(directive)
+    return reason
+
+
 def pin_directed_residency(
     reasons: dict[str, Optional[str]], directed: Mapping[str, Directive]
 ) -> None:
@@ -820,8 +830,8 @@ def pin_directed_residency(
     ``lx=True`` buffers are judged by :func:`require_directed_residency`, and
     :func:`must_reside` marks them."""
     for name, directive in directed.items():
-        if directive.lx is False and reasons.get(name, "") is None:
-            reasons[name] = lx_false_reason(directive)
+        if name in reasons:
+            reasons[name] = directed_reason(reasons[name], directive)
 
 
 def require_directed_residency(
@@ -984,6 +994,8 @@ def _read_placement_facts(
             )
             if failure is not None:
                 reason = f"clone ownership: {failure}"
+        require_directed_residency({input_name: reason}, directed)
+        reason = directed_reason(reason, directed.get(input_name))
         clone_size = input_footprint(graph, input_name, ncores)
         input_facts[input_name] = BufferFacts(
             uses=tuple(uses),
@@ -991,6 +1003,7 @@ def _read_placement_facts(
             size_per_core=clone_size,
             lx_view=lx_views.get(input_name),
             residency_reason=reason,
+            must_reside=must_reside(directed, input_name),
         )
 
         # Reverse-parent edge (issue #3212): let the input clone's last consumer
@@ -1238,6 +1251,8 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
                 mutated_buffers=mutated_buffers,
                 division_is_fixed=False,
             )
+            require_directed_residency({name: reason}, directed)
+            reason = directed_reason(reason, directed.get(name))
             facts.buffers[name] = BufferFacts(
                 uses=tuple(uses),
                 lifetime=live_ranges.get(name),
@@ -1247,5 +1262,6 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
                     graph.get_buffer(name).layout.device_layout
                 ),
                 residency_reason=reason,
+                must_reside=must_reside(directed, name),
             )
     return facts

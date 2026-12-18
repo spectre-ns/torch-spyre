@@ -696,6 +696,9 @@ def _write_offsets_and_clones(
             if hoist_before is not None:
                 _clear_loop_membership_metadata(new_buffer)
             editor.set_allocation(new_buffer, entry.offset, entry.view)
+            # Which copy holds each input in LX, for ``check_spyre_directives``.
+            copies = lowering.__dict__.setdefault("_spyre_input_copies", {})
+            copies[name] = new_buffer.get_name()
 
         elif name in outputs:
             drain_plan = drain_plans.get(name)

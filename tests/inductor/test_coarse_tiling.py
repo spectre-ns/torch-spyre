@@ -10540,6 +10540,7 @@ class TestHoistedInputClone(unittest.TestCase):
         clone = SimpleNamespace(
             loop_member=object(),
             _loop_carry_record=object(),
+            get_name=lambda: "x_lx",
         )
         editor = MagicMock()
         editor.push_allocation_with_clone.return_value = clone
@@ -10594,7 +10595,9 @@ class TestHoistedInputClone(unittest.TestCase):
             return real_entry(g, name, us, program=program, handoff_child=handoff_child)
 
         editor = MagicMock()
-        editor.push_allocation_with_clone.return_value = SimpleNamespace()
+        editor.push_allocation_with_clone.return_value = SimpleNamespace(
+            get_name=lambda: "clone"
+        )
         with (
             patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             patch.object(apply_plan_module, "get_buffer_users", return_value=users),

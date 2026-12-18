@@ -291,6 +291,12 @@ def build_cd_bound_buffers(
             # buffer to the solver (it would trip the >=1-division invariant).
             # The input simply stays in HBM, as it would uncloned.
             if not divs:
+                if facts[input_name].must_reside:
+                    raise Unsupported(
+                        f"spyre_directive at {facts[input_name].must_reside}: "
+                        f"lx=True on graph input {input_name} cannot be met, no "
+                        "division of its readers can read a copy in LX"
+                    )
                 continue
             input_clone_matches[input_name] = matches
             residency_by_buf[input_name] = None
@@ -314,7 +320,21 @@ def build_cd_bound_buffers(
                     residency_reason=None,
                     lifetime=live_ranges[input_name],
                     boundary=BufferType.Input,
+                    must_reside=facts[input_name].must_reside,
                 )
+            )
+
+    # A graph input the planner makes no LX copy of cannot be directed into LX.
+    for input_name, input_facts in facts.items():
+        if (
+            input_facts.tick is None
+            and input_facts.must_reside
+            and input_name not in input_clone_matches
+        ):
+            raise Unsupported(
+                f"spyre_directive at {input_facts.must_reside}: lx=True on graph "
+                f"input {input_name} cannot be met, the planner makes no LX copy "
+                "of it"
             )
 
     for output_name in op_buffer_names(optimization_graph):

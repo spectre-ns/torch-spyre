@@ -202,29 +202,26 @@ def test_fold_merges_agreeing_directives_and_rejects_conflicting_ones():
         fold_spyre_directives(gm.graph)
 
 
-def test_fold_meets_lx_false_on_a_graph_input():
+@pytest.mark.parametrize("lx", [True, False])
+def test_fold_keeps_lx_on_the_marker_of_a_graph_input(lx):
     def fn(a):
-        return marker(a, False, [], [], []) + 1
+        return marker(a, lx, [], [], []) + 1
 
     gm = _capture(fn, torch.randn(4, 8))
     fold_spyre_directives(gm.graph)
-    assert not _producer(gm)
+    # The AOT trace carries no meta onto a placeholder: the marker holds it.
+    (holder,) = _producer(gm)
+    assert holder.target in (marker, marker.default)
+    assert node_directive(holder).lx is lx
 
 
-# TODO: lx=True and work_div on a graph input name the copy that takes it into
-# LX (LX allocator 10r-4); then these become positive tests.
 @expects_raise
-@pytest.mark.parametrize(
-    "args", [(True, [], []), (None, [0], [2])], ids=["lx_true", "work_div"]
-)
-def test_fold_rejects_lx_true_and_work_div_on_a_graph_input(args):
-    lx, axes, splits = args
-
+def test_fold_rejects_work_div_on_a_graph_input():
     def fn(a):
-        return marker(a, lx, [a] if axes else [], axes, splits) + 1
+        return marker(a, None, [a], [0], [2]) + 1
 
     gm = _capture(fn, torch.randn(4, 8))
-    with pytest.raises(Unsupported, match="graph input.*not supported yet"):
+    with pytest.raises(Unsupported, match="graph input.*work_div is not supported"):
         fold_spyre_directives(gm.graph)
 
 
@@ -285,6 +282,17 @@ def test_place_names_a_graph_input_operand():
     assert node_directive(add).work_div == (
         WorkDivEntry(f"input={placeholder.target}", 0, 2),
     )
+
+
+def test_place_hands_a_graph_input_directive_to_its_placeholder():
+    gm = make_fx(lambda x: marker(x, None, [], [], []) * 2)(torch.randn(4))
+    (call,) = [n for n in gm.graph.nodes if n.target is marker.default]
+    call.meta["custom"] = {DIRECTIVE_KEY: Directive("d0", "f.py:1", lx=True)}
+    place_spyre_directives(gm.graph)
+    assert not _markers(gm)
+    (placeholder,) = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    directive = node_directive(placeholder)
+    assert directive.lx is True and directive.placed
 
 
 def test_place_erases_the_folded_markers():
@@ -460,3 +468,22 @@ def test_lx_is_enforced_by_the_plan(lx):
         actual = _compile(fn, a.to("spyre"), b.to("spyre")).cpu()
     torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
     assert any(f"lx={lx} on" in m and "is met" in m for m in logs), logs
+
+
+@pytest.mark.parametrize("lx", [True, False])
+def test_lx_on_a_graph_input(lx):
+    a = torch.randn(64, 128, dtype=torch.float16)
+    b = torch.randn(128, 64, dtype=torch.float16) / 16
+    c = torch.randn(128, 64, dtype=torch.float16) / 16
+
+    def fn(a, b, c):
+        a = spyre_directive(a, lx=lx)
+        return a @ b, a @ c
+
+    patch = {"lx_planning": True, "allow_all_ops_in_lx_planning": True}
+    with config.patch(patch), _directive_logs() as logs:
+        actual = _compile(fn, *(t.to("spyre") for t in (a, b, c)))
+    expected = fn(a.float(), b.float(), c.float())
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got.cpu().float(), want, atol=0.1, rtol=1e-2)
+    assert any(f"lx={lx} on graph input" in m and "is met" in m for m in logs), logs
