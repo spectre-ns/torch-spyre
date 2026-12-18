@@ -37,6 +37,7 @@ from torch._inductor.virtualized import V
 from . import config
 from .constants import MATMUL_REDUCTION_OPS
 from .ir import FixedTiledLayout
+from .directives import op_directive
 from .logging_utils import get_inductor_logger
 from .errors import Unsupported
 from .loop_facts import enclosing_loops, read_advance, strict_loop_vars
@@ -570,6 +571,12 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
         if copy_op is None:
             logger.debug(
                 "read-copy elision declined for %s: copy is absent",
+                record.consumer_name,
+            )
+            continue
+        if op_directive(copy_op) is not None:
+            logger.debug(
+                "read-copy elision declined for %s: copy carries a spyre_directive",
                 record.consumer_name,
             )
             continue

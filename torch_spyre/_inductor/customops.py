@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import torch
 import torch._dynamo
@@ -52,6 +52,47 @@ def tile_dim_marker(x: torch.Tensor, dim: int) -> torch.Tensor:
 @tile_dim_marker.register_fake
 def _(x: torch.Tensor, dim: int) -> torch.Tensor:
     return torch.empty_like(x)
+
+
+@torch.library.custom_op("spyre::directive", mutates_args=())
+def directive(
+    x: torch.Tensor,
+    lx: Optional[bool],
+    operands: list[torch.Tensor],
+    axes: list[int],
+    splits: list[int],
+) -> torch.Tensor:
+    """The marker ``spyre_directive`` leaves in a traced graph (RFC 6012).
+
+    ``fold_spyre_directives`` moves the directive onto the node that produced
+    ``x``; the marker stays until ``place_spyre_directives`` erases it, so its
+    arguments key the graph cache.
+    """
+    return x.clone()
+
+
+@directive.register_fake
+def _(
+    x: torch.Tensor,
+    lx: Optional[bool],
+    operands: list[torch.Tensor],
+    axes: list[int],
+    splits: list[int],
+) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+# Kept by dead-code passes when the caller drops the returned value: the
+# directive still names the buffer.
+torch.fx.node.has_side_effect(torch.ops.spyre.directive.default)
+
+
+def _directive_backward(ctx: Any, grad: torch.Tensor) -> tuple:
+    # The marker is the identity on ``x``; the operands only name tensors.
+    return grad, None, None, None, None
+
+
+directive.register_autograd(_directive_backward)
 
 
 @torch.library.custom_op("spyre::active_count_marker", mutates_args=())

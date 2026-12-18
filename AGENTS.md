@@ -132,6 +132,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
+| `SPYRE_INDUCTOR_IGNORE_LX_DIRECTIVES=1` | Drop the `lx=` key of every `spyre_directive`; the planner decides residency |
 | `LAYOUT_SOLVER` | LX layout solver: `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
 | `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve; the best wins (default 8) |
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 100) |

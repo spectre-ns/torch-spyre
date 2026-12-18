@@ -24,6 +24,7 @@ from functools import wraps
 from typing import Any
 
 from .propagate_hints import spyre_hint, get_op_hints  # noqa: F401
+from .directives import spyre_directive  # noqa: F401
 from torch_spyre.profiler._ffdc import CATEGORY_COMPILE_FRONTEND, try_collect
 
 _autoload_lock = threading.Lock()

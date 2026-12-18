@@ -119,6 +119,11 @@ from .loop_node import (
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
 from .read_copy_elision import elide_proven_read_copies
+from .directives import (
+    check_spyre_directives,
+    fold_spyre_directives,
+    place_spyre_directives,
+)
 from .materialize_hinted_views import materialize_hinted_views
 from .wsr.loop_tiling_lowering import tile_groups
 from .precision_cast_barriers import drop_precision_cast_barriers
@@ -310,7 +315,15 @@ class CustomPreGradPasses(_SpyreGraphPassPipeline):
     """
 
     def __init__(self):
-        super().__init__([])
+        super().__init__([fold_spyre_directives])
+
+    def _has_spyre_device(self, target: torch.fx.graph.Graph) -> bool:
+        # Dynamo's graph keeps its fake values under "example_value".
+        return any(
+            isinstance(value := node.meta.get("example_value"), torch.Tensor)
+            and value.device.type == DEVICE_NAME
+            for node in target.nodes
+        ) or _graph_has_spyre_device(target)
 
 
 class CustomPrePasses(_SpyreGraphPassPipeline):
@@ -320,7 +333,9 @@ class CustomPrePasses(_SpyreGraphPassPipeline):
     """
 
     def __init__(self):
-        super().__init__([materialize_hinted_views, collect_spyre_hints])
+        super().__init__(
+            [place_spyre_directives, materialize_hinted_views, collect_spyre_hints]
+        )
 
 
 class CustomPostPasses(_SpyreGraphPassPipeline):
@@ -664,6 +679,8 @@ class CustomPreSchedulingPasses:
             # Preserve copies through physical planning, then remove only
             # those whose direct-read form is proven equivalent.
             elide_proven_read_copies,
+            # Every spyre_directive is met by the final plan, or the compile fails.
+            check_spyre_directives,
         ]
 
     def __call__(self, graph: GraphLowering) -> None:
