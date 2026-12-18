@@ -475,6 +475,31 @@ def graph_directives(graph: GraphLowering) -> dict[str, Directive]:
     }
 
 
+def _check_work_div(
+    graph: GraphLowering, op: Operation, directive: Directive, where: str
+) -> None:
+    """The committed division of ``op`` is the one the directive pins."""
+    expected = getattr(graph, "_spyre_directive_splits", {}).get(directive.ident)
+    if expected is None:
+        raise Unsupported(
+            f"{where}: work_div on {op.get_name()} was never applied (the "
+            "work-division pass did not divide this op)"
+        )
+    ownership = getattr(op, "iteration_space_ownership", None)
+    committed = ownership.work_slices if ownership is not None else {}
+    unmet = {
+        str(sym): (split, int(committed.get(sym, 1)))
+        for sym, split in expected.items()
+        if int(committed.get(sym, 1)) != split
+    }
+    if unmet:
+        raise Unsupported(
+            f"{where}: work_div on {op.get_name()} is not met; "
+            + ", ".join(f"{s} wants {w}, is {h}" for s, (w, h) in unmet.items())
+        )
+    logger.info("%s: work_div on %s is met: %s", where, op.get_name(), expected)
+
+
 def check_spyre_directives(graph: GraphLowering) -> None:
     """Raise ``Unsupported`` for a directive the final plan does not meet."""
     expected = graph_directives(graph)
@@ -498,9 +523,7 @@ def check_spyre_directives(graph: GraphLowering) -> None:
             )
         name = op.get_name()
         if directive.work_div:
-            raise Unsupported(
-                f"{where}: work_div directives are not supported yet ({name})"
-            )
+            _check_work_div(graph, op, directive, where)
         if directive.lx is None:
             continue
         if directive.lx and not config.lx_planning:

@@ -15,6 +15,9 @@
 """spyre_directive (RFC 6012): the API, the passes that carry a directive
 through tracing, and the check that the final plan meets it."""
 
+import contextlib
+import logging
+import logging.handlers
 import operator
 
 import pytest
@@ -359,15 +362,85 @@ def test_directive_on_a_view_raises():
         _compile(fn, a)
 
 
+@contextlib.contextmanager
+def _directive_logs():
+    logger = logging.getLogger("spyre.inductor.directives")
+    level = logger.level
+    handler = logging.handlers.MemoryHandler(capacity=1000)
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    messages: list[str] = []
+    try:
+        yield messages
+    finally:
+        handler.flush()
+        messages.extend(record.getMessage() for record in handler.buffer)
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+
+
+@pytest.mark.parametrize("lx_planning", [False, True], ids=["hbm", "lx"])
+@pytest.mark.parametrize(
+    "case", ["pointwise_rows", "pointwise_columns", "matmul_rows", "input_key"]
+)
+def test_work_div_is_met(case, lx_planning):
+    a = torch.randn(128, 256, dtype=torch.float16)
+    # Scaled so a matmul result stays near 1: fp16 holds it to about 1e-3, and
+    # fp16 accumulation over the 256-long reduction to a few 1e-2.
+    b = torch.randn(256, 128, dtype=torch.float16) / 16
+
+    def fn(a, b):
+        c = a * 2
+        if case == "pointwise_rows":
+            y = spyre_directive(c + 1, work_div={c: (0, 4)})
+        elif case == "pointwise_columns":
+            y = spyre_directive(c + 1, work_div={c: (1, 2)})
+        elif case == "matmul_rows":
+            y = spyre_directive(c @ b, work_div={c: (0, 4)})
+        else:
+            y = spyre_directive(a @ b, work_div={a: (0, 4), b: (1, 2)})
+        return y * 3
+
+    patch = {"sencores": 8, "lx_planning": lx_planning}
+    if lx_planning:
+        patch["allow_all_ops_in_lx_planning"] = True
+    with config.patch(patch), _directive_logs() as logs:
+        actual = _compile(fn, a.to("spyre"), b.to("spyre")).cpu()
+    expected = fn(a.float(), b.float())
+    torch.testing.assert_close(actual.float(), expected, atol=0.1, rtol=1e-2)
+    assert any("work_div on" in m and "is met" in m for m in logs), logs
+
+
 @expects_raise
-def test_work_div_is_not_supported_yet():
-    # TODO(10r-2): honour work_div; this becomes a positive test.
-    a = torch.randn(64, 128, dtype=torch.float16).to("spyre")
+@config.patch({"sencores": 2})
+def test_work_div_over_sencores_raises():
+    a = torch.randn(128, 256, dtype=torch.float16).to("spyre")
 
     def fn(a):
-        return spyre_directive(a + 1, work_div={a: (0, 2)}) * 2
+        return spyre_directive(a + 1, work_div={a: (0, 4)}) * 2
 
-    with pytest.raises(
-        BackendCompilerFailed, match="work_div directives are not supported yet"
-    ):
+    with pytest.raises(BackendCompilerFailed, match="more than SENCORES=2"):
         _compile(fn, a)
+
+
+@expects_raise
+@config.patch({"sencores": 8})
+def test_work_div_must_agree_with_a_scope_hint():
+    import torch_spyre._inductor.wsr.propagate_named_dims as pnd
+    from torch_spyre._inductor import spyre_hint
+
+    a = torch.randn(128, 256, dtype=torch.float16).to("spyre")
+    pnd.reset()
+    pnd.declare_tensor_dim("M", 128)
+    pnd.declare_tensor_dim("N", 256)
+    pnd.name_tensor_dims(a, ["M", "N"])
+
+    def fn(a):
+        with spyre_hint(work_div={"M": 2}):
+            return spyre_directive(a + 1, work_div={a: (0, 4)}) * 2
+
+    try:
+        with pytest.raises(BackendCompilerFailed, match="spyre_hint scope splits it 2"):
+            _compile(fn, a)
+    finally:
+        pnd.reset()

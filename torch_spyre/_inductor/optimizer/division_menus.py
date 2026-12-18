@@ -72,6 +72,7 @@ from torch_spyre._inductor.work_division import (
     divided_copy_of_deferred_op,
     enumerate_work_division_candidates,
     hard_domain_violation,
+    directive_work_div,
     has_resolved_work_div_hint,
     work_division_splits_are_legal,
 )
@@ -319,6 +320,8 @@ class DivisionPins:
             return "deferred direct graph-input read"
         if isinstance(op, ComputedBuffer) and getattr(op, "shard_pinned_splits", None):
             return "shard plan"
+        if isinstance(op, ComputedBuffer) and (directive := directive_work_div(op)):
+            return f"user directive at {directive.source}"
         if (
             not config.ignore_work_division_hints
             and isinstance(op, ComputedBuffer)
