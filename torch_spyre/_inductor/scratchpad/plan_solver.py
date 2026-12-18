@@ -46,6 +46,17 @@ class SolveError(Exception):
     """Raised when a solver is unable to find a solution"""
 
 
+class InfeasiblePlan(SolveError):
+    """Raised when the solve proved that no plan meets the constraints.
+
+    A :class:`SolveError` that says why: the model is infeasible, not out of time.
+    Keeping every buffer in HBM is always a legal choice, so the proof never comes
+    from LX capacity: a decision pinned before the solve breaks a rule that holds
+    wherever the data lives. ``scratchpad_planning`` answers it as it answers
+    every ``SolveError``.
+    """
+
+
 class BufferType(Enum):
     Intermediate = 0
     Input = 1
