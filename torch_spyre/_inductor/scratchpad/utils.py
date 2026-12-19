@@ -45,7 +45,7 @@ from torch_spyre._inductor.pass_utils import (
     device_coordinates,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.graph import Box
 
 
 # Op outputs NOT eligible for LX-pinning; every other op is eligible by
@@ -749,7 +749,7 @@ def _would_produce_lx_back_gap(
     return False
 
 
-def plot_buffers(buffers: list[LifetimeBoundBuffer], max_height: int):
+def plot_buffers(buffers: list[Box], max_height: int):
     """Visualize a scratchpad allocation layout.
 
     Allocated buffers are shown in blue; buffers that exceed the capacity
