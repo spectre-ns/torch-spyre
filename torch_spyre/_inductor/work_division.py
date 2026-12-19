@@ -2440,7 +2440,7 @@ def _pool_batch_first_planner(
     may be split.  A blocked batch is absent from ``output_dims``, and
     _pool_batch_var then returns None (no reorder).  ``committed_splits`` and
     ``allowed_splits`` are passed through unchanged, so span floors and split
-    domains (e.g. padded_pool_spatial_blocked_vars) still hold.
+    domains (e.g. the PADDED_POOL_SPATIAL rule) still hold.
     """
     batch = _pool_batch_var(op, output_dims, it_space_adjusted)
     if batch is None or output_dims[0] is batch:
@@ -2468,7 +2468,7 @@ def _pool_batch_var(
 
     A pool's ranges are ``[N, C, H_out, W_out]`` (see ``_lower_pool2d``), so the
     batch is the first var of the output write -- the same positional reading
-    ``conv_spatial_blocked_vars`` uses for the spatial dims.  A size-1 batch
+    the strided-spatial rule uses for the spatial dims.  A size-1 batch
     has no var, so the first var must also match ``N`` in size.
     """
     data = getattr(op, "data", None)

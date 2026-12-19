@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 import sympy
+from sympy import divisors
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
@@ -387,11 +388,104 @@ def _window_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult
     return ConstraintResult(blocked=set(window_dims))
 
 
+def _strided_spatial_unsplit(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Block output image dims for strided windows while the config forbids splitting
+    them. Span-limit commitments win, handled by ``merge_constraint_results``."""
+    assert isinstance(node, WindowedReductionNode)
+    if not config.disable_conv2d_spatial_split:
+        return ConstraintResult()
+    return ConstraintResult(
+        blocked={
+            sym
+            for sym in node.strided_spatial_syms
+            if sym in frame.it_space and concretize_expr(frame.it_space[sym]) > 1
+        }
+    )
+
+
+def _padded_pool_spatial(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """Keep a padded pool's padded output spatial dims unsplit.
+
+    The pad lanes are filled on chip by the backend, and a core slice that
+    starts after the front pad gets its HBM start address shifted back by the
+    pad.  On the bundle path that address is symbolic, and without backend
+    support for shifting it the backend compiler rejects an undeclared symbol.
+    A pad axis split down to fewer outputs per core than the pad, which the
+    backend's own work division forbids, gives silently wrong results.  Batch
+    and channel splits are unaffected.
+
+    Fail closed: an unblocked padded split gives wrong results or a backend
+    error, so when the padded vars cannot be identified the op is rejected
+    rather than left unconstrained.
+    """
+    assert isinstance(node, WindowedReductionNode)
+    pool = node.padded_pool
+    if pool is None:
+        return ConstraintResult()
+    if pool.unidentified is not None:
+        raise Unsupported(
+            f"{node.name}: padded {node.reduction_type} "
+            f"(pad={pool.pads}): cannot identify its padded output spatial dims to "
+            f"keep them unsplit ({pool.unidentified})"
+        )
+    if not config.pool_padded_spatial_split:
+        return ConstraintResult(blocked={var for var, _, _ in pool.padded})
+    # With backend support, a split is legal while every core keeps more
+    # outputs than the pad (1 output per core under pad 1 gave wrong results).
+    return ConstraintResult(
+        allowed_splits={
+            var: frozenset(int(d) for d in divisors(size) if size // d > pad)
+            or frozenset({1})
+            for var, size, pad in pool.padded
+        }
+    )
+
+
+def _padded_conv_spatial(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """Keep a padded depthwise conv's output channel and padded spatial dims unsplit.
+
+    Same ground as ``_padded_pool_spatial`` for the spatial dims: the pad lanes are
+    filled on chip by the backend, and a core slice that starts after the front pad
+    gets its HBM start address shifted back by the pad; a pad axis split down to fewer
+    outputs per core than the pad is wrong (the backend's own work division forbids
+    it).
+
+    The CHANNEL dim is blocked too, but only for a different reason: a channel-split
+    padded depthwise conv reads its input slice from the wrong HBM address on every
+    core past the first (channels after the first per-core block are garbage; verified
+    down to a 2-way split of C=128, K=3, pad=1 -- correct at pad=0 and correct unsplit
+    at any C).  The pool datapath splits channels under padding fine, so the defect is
+    specific to the depthwise conv's per-core input addressing in the backend.  Block
+    the split here until that is fixed; an unpadded conv keeps its full split domain.
+    Batch splits are unaffected.
+
+    Fail closed, as ``_padded_pool_spatial`` does: an unblocked split of these dims
+    gives wrong results, so when they cannot be identified the op is rejected rather
+    than left unconstrained.
+    """
+    assert isinstance(node, WindowedReductionNode)
+    conv = node.padded_conv
+    if conv is None:
+        return ConstraintResult()
+    if conv.unidentified is not None:
+        raise Unsupported(
+            f"{node.name}: padded {node.reduction_type} (pad={conv.pads}): "
+            f"cannot identify its channel and padded spatial dims to keep them "
+            f"unsplit ({conv.unidentified})"
+        )
+    return ConstraintResult(blocked=set(conv.blocked))
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
+    Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
+    Restriction.PADDED_POOL_SPATIAL: _padded_pool_spatial,
+    Restriction.PADDED_CONV_SPATIAL: _padded_conv_spatial,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,

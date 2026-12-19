@@ -12244,7 +12244,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
                 # Multi-stick channels under padding (C=128 = 2 channel
                 # sticks): the channel dim must stay unsplit while padded
-                # (padded_conv_spatial_blocked_vars) -- a channel-split padded
+                # (PADDED_CONV_SPATIAL) -- a channel-split padded
                 # conv reads its input slice from the wrong HBM address on
                 # every core past the first.  The weight arrives with the
                 # kernel in the stick ([128, 1, 1, 64]) and is restickified.
@@ -12789,7 +12789,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (1, 0),
                 ),
                 # Multi-core padded: the padded spatial dims stay whole
-                # (padded_pool_spatial_blocked_vars), leaving the batch (4) and
+                # (the PADDED_POOL_SPATIAL rule), leaving the batch (4) and
                 # channels (128 = 2 sticks) for work division to split.
                 "max_k3s1p1_4x128x16x16": (
                     "max",
