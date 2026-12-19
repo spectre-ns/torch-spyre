@@ -52,7 +52,7 @@ def ceil_div(a: int, b: int) -> int:
 
 def division_symbol(buffer_name: str) -> sympy.Symbol:
     """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
+    :attr:`Box.sym_division`). One constructor so a term built
     from a buffer's *name* (a relayout copy pricing its source) and the
     engine's binding built from the buffer agree on name and assumptions."""
     return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
@@ -117,91 +117,9 @@ class Box:
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
-
-    def __post_init__(self) -> None:
-        # Not also asserted non-empty: buffers are sometimes registered before
-        # their uses are known and filled in afterwards (see
-        # ``make_buffer_registry`` in tests/inductor/test_scratchpad_patterns.py),
-        # and an empty list is vacuously strictly increasing. Callers that read
-        # ``start_time``/``end_time`` still require a non-empty list.
-        #
-        # This runs at construction only, so it does not see later mutation of
-        # ``uses``; the in-place invariants therefore test the property they need
-        # directly rather than inferring it from ``read_count``.
-        assert all(a < b for a, b in zip(self.uses, self.uses[1:])), (
-            f"buffer {self.name} has uses={self.uses}, which is not strictly "
-            "increasing; uses carries one distinct index per accessing operation"
-        )
-        if self.lifetime is not None and self.uses:
-            start, end = self.lifetime
-            assert start <= self.uses[0], (
-                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
-                f"after nominal start {self.uses[0]}"
-            )
-            assert end >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
-                f"before nominal exclusive end {self.uses[-1] + 1}"
-            )
-
-    @property
-    def read_count(self) -> int:
-        """Number of reads.  For a computed buffer the first use is the producing
-        write, so every use but that one is a read; when ``first_use_is_read``
-        (a graph input) every use is a read.  Exact because ``uses`` holds one
-        distinct index per accessing op.
-
-        This counts the buffer's reads, not the reads residency would save: an
-        input's first read is the clone-in that pinning cannot avoid, so a cost
-        model has to discount it separately (see
-        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
-        the transient empty-``uses`` state described in :meth:`__post_init__`.
-        """
-        return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
-
-    @property
-    def start_time(self) -> int:
-        if self.lifetime is not None:
-            assert self.lifetime[0] <= self.uses[0], (
-                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
-                f"after its first use {self.uses[0]}; whoever reassigned uses "
-                "must rebuild lifetime"
-            )
-            return self.lifetime[0]
-        return self.uses[0]
-
-    @property
-    def end_time(self) -> int:
-        if self.lifetime is not None:
-            assert self.lifetime[1] >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
-                f"before its last use {self.uses[-1]}; whoever reassigned uses "
-                "must rebuild lifetime"
-            )
-            return self.lifetime[1]
-        return self.uses[-1] + 1
-
-    @property
-    def min_footprint(self) -> int:
-        """Smallest LX footprint the buffer can take, for the capacity check"""
-        return self.size
-
-    def overlaps_in_time(self, other: "Box") -> bool:
-        """Returns true iff self and other overlap in time."""
-        return self.start_time < other.end_time and other.start_time < self.end_time
-
-    @property
-    def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
-
-
-@dataclass
-class CoreDivisionBuffer(Box):
-    """A :class:`Box` carrying the joint core-division metadata
-
-    The placement-only solvers (first-fit/best-fit) never look at these
-    fields, so they stay on this subclass rather than the shared base.
-    """
-
+    # The core divisions the co-optimizing solve chooses among, each with its
+    # tiling. Empty where the division is fixed upstream (the placement path),
+    # and then the footprint is ``size``.
     core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
     # Producer buffer names; defines the producer->consumer edges for matching.
     parents: list[str] = field(default_factory=list[str])
@@ -268,6 +186,76 @@ class CoreDivisionBuffer(Box):
     # (:meth:`padded_extent`). Filled by the allocator.
     padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Not also asserted non-empty: buffers are sometimes registered before
+        # their uses are known and filled in afterwards (see
+        # ``make_buffer_registry`` in tests/inductor/test_scratchpad_patterns.py),
+        # and an empty list is vacuously strictly increasing. Callers that read
+        # ``start_time``/``end_time`` still require a non-empty list.
+        #
+        # This runs at construction only, so it does not see later mutation of
+        # ``uses``; the in-place invariants therefore test the property they need
+        # directly rather than inferring it from ``read_count``.
+        assert all(a < b for a, b in zip(self.uses, self.uses[1:])), (
+            f"buffer {self.name} has uses={self.uses}, which is not strictly "
+            "increasing; uses carries one distinct index per accessing operation"
+        )
+        if self.lifetime is not None and self.uses:
+            start, end = self.lifetime
+            assert start <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after nominal start {self.uses[0]}"
+            )
+            assert end >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before nominal exclusive end {self.uses[-1] + 1}"
+            )
+
+    @property
+    def read_count(self) -> int:
+        """Number of reads.  For a computed buffer the first use is the producing
+        write, so every use but that one is a read; when ``first_use_is_read``
+        (a graph input) every use is a read.  Exact because ``uses`` holds one
+        distinct index per accessing op.
+
+        This counts the buffer's reads, not the reads residency would save: an
+        input's first read is the clone-in that pinning cannot avoid, so a cost
+        model has to discount it separately (see
+        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
+        the transient empty-``uses`` state described in :meth:`__post_init__`.
+        """
+        return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
+
+    @property
+    def start_time(self) -> int:
+        if self.lifetime is not None:
+            assert self.lifetime[0] <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after its first use {self.uses[0]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
+            return self.lifetime[0]
+        return self.uses[0]
+
+    @property
+    def end_time(self) -> int:
+        if self.lifetime is not None:
+            assert self.lifetime[1] >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before its last use {self.uses[-1]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
+            return self.lifetime[1]
+        return self.uses[-1] + 1
+
+    def overlaps_in_time(self, other: "Box") -> bool:
+        """Returns true iff self and other overlap in time."""
+        return self.start_time < other.end_time and other.start_time < self.end_time
+
+    @property
+    def sym_is_lx(self) -> sympy.Symbol:
+        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
+
     def padded_extent(self, host_dim: int, tiling: TileSpec) -> int:
         """How far ``tiling`` makes this buffer's op run along the device dim
         that output range ``host_dim`` tiles: the device extent, or the
@@ -317,9 +305,10 @@ class CoreDivisionBuffer(Box):
 
     @property
     def min_footprint(self) -> int:
-        """Smallest :meth:`per_core_size` any candidate division allows. With no
-        candidates there is nothing to divide by, so it falls back to ``size``
-        (the placement-only case ``_wrap`` also dispatches on)."""
+        """Smallest LX footprint the buffer can take, for the capacity check:
+        the smallest :meth:`per_core_size` any candidate division allows. With
+        no candidates there is nothing to divide by, so it falls back to
+        ``size`` (the placement-only case ``_wrap`` also dispatches on)."""
         if not self.core_divisions:
             return self.size
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
