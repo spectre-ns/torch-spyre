@@ -94,10 +94,10 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
     SolveError,
-    RelayoutCopyBuffer,
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -3364,7 +3364,7 @@ def commit_lx_views(
     for buffer in allocation:
         # A relayout copy is not a graph buffer: materialize_lx_relayouts
         # creates its destination, carrying the plan's view.
-        if buffer.address is None or isinstance(buffer, RelayoutCopyBuffer):
+        if buffer.address is None or isinstance(buffer, Relayout):
             continue
         view = source_views.get(buffer.name) or views.get(buffer.name)
         if view is None:
@@ -3589,9 +3589,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             graph,
             {buf.name: [cd.splits for cd in buf.core_divisions] for buf in buffers},
             relayout_sources={
-                buf.relayout_parent
-                for buf in buffers
-                if isinstance(buf, RelayoutCopyBuffer)
+                buf.relayout_parent for buf in buffers if isinstance(buf, Relayout)
             },
         )
 
@@ -3731,7 +3729,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # pinned out.
         if cost_expr is not None:
             for copy in sorted(
-                (b for b in solver.buffers if isinstance(b, RelayoutCopyBuffer)),
+                (b for b in solver.buffers if isinstance(b, Relayout)),
                 key=lambda b: b.name,
             ):
                 cost_expr = cost_expr + copy.cost_term()
@@ -5286,8 +5284,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _relayout_copy_buffers(
         buffers: Sequence[Box],
         capacity: int | None = None,
-    ) -> list[RelayoutCopyBuffer]:
-        """One :class:`RelayoutCopyBuffer` per relayout group enumerated across
+    ) -> list[Relayout]:
+        """One :class:`Relayout` per relayout group enumerated across
         ``buffers``: the destination the solver places, live from the group's
         first consumer to its last, carrying every priced candidate that lands
         on it. A group whose source is not among the buffers has nothing to
@@ -5307,7 +5305,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 for candidate in candidates:
                     groups.setdefault(candidate.group_key, []).append(candidate)
         ticks = {b.name: b.start_time for b in buffers}
-        copies: list[RelayoutCopyBuffer] = []
+        copies: list[Relayout] = []
         oversized = 0
         for (parent, group), candidates in sorted(groups.items()):
             source = by_name.get(parent)
