@@ -89,6 +89,7 @@ from .core_mapping import (
 from .constants import (
     ABSMAX_OP,
     CONV2D_FWD_OP,
+    DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -139,6 +140,11 @@ _SPYRE_METADATA_ATTRS = (
     # loop_tiling_lowering.lower_loop_tiling, read by finalize_layouts in
     # insert_restickify.py to promote accum_full to FixedTiledLayout when needed.
     "_tiled_reduction_accum_name",
+    # The coordinate-mask value track_padding_value chose for the op's inputs,
+    # read by SpyreKernel.load. Passes after it (insert_ea_shuffle,
+    # insert_restickify) redirect reads by rebuilding the op, which must keep
+    # the mask.
+    "input_mask_values",
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
@@ -497,6 +503,19 @@ def op_read_writes(op: Operation) -> ReadWrites:
         rw = op.get_read_writes()
         op.__dict__["_ts_cached_read_writes"] = rw
     return rw
+
+
+def is_cpu_host_buffer(op: Operation) -> bool:
+    """True for a ComputedBuffer that is not on the Spyre device.
+
+    CPU/host buffers participate in the joint division map (as producers or
+    consumers in the slicing-match) but never reside in LX and are never
+    re-sliced, so they keep their committed division.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return False
+    layout = op.maybe_get_layout()
+    return layout is None or layout.device.type != DEVICE_NAME
 
 
 def op_short_name(op: Operation) -> str:

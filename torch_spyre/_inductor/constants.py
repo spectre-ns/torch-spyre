@@ -21,6 +21,11 @@ IDENTITY_OP = "identity"
 SHUFFLE_OP = "shuffle"
 RESTICKIFY_OP = "ReStickifyOpHBM"
 
+# The card's physical figures.
+SPYRE_LX_BYTES = 2 << 20  # per core
+SPYRE_LX_ALLOCATION_GRANULARITY_BYTES = 128
+SPYRE_STICK_BYTES = 128  # for every DataFormats
+
 # Relative restickify cost per device byte, by device dtype. The restickify cost
 # is (device size in bytes) x this weight. 32-bit formats take 2 passes per stick,
 # so they are 2x slower than fp16 for the same number of bytes (and therefore 4x
@@ -343,9 +348,10 @@ CONV2D_LAYOUT_LABELS = ["OUTPUT", "INPUT", "KERNEL", "KERNEL_IDX"]
 #
 # Finite rather than +/-inf: inf encodes as NaN through these paths, and
 # max(x, NaN) == NaN would poison the whole reduction, not just the padded
-# lanes.  Used by codegen for reduction padding masks (_get_mask_value, see
-# codegen/superdsc.py) and by the max_pool2d lowering as the ``padval`` the
-# backend fills the LX pad lanes with (_MAX_POOL_PAD_VALUE in lowering.py).
+# lanes (see padding.py, _FP16_MAX).  Used by padding analysis for reduction
+# padding masks (padding.get_pad_value) and by the max_pool2d lowering as the
+# ``padval`` the backend fills the LX pad lanes with (_MAX_POOL_PAD_VALUE in
+# lowering.py).
 FP16_MAX = 65504.0
 FP16_MIN = -65504.0
 
